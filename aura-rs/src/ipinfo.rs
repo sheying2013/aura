@@ -626,7 +626,12 @@ pub fn proxy_url(port: u16, user: Option<&str>, pass: Option<&str>) -> String {
         Some(s) if !s.is_empty() => s,
         _ => "pass",
     };
-    format!("http://{}:{}@127.0.0.1:{}", u, p, port)
+    format!(
+        "http://{}:{}@127.0.0.1:{}",
+        urlencoding::encode(u),
+        urlencoding::encode(p),
+        port
+    )
 }
 
 // ---------- 对外接口：归属地 ----------

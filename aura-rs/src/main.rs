@@ -14,6 +14,7 @@ use aura::auth::Auth;
 use aura::config_apply::{ConfigManager, DbSettings};
 use aura::db::Db;
 use aura::panel_config::PanelConfig;
+use aura::relay_gateway::{ClashRelayRotator, RelayGateway};
 use aura::scheduler::{self, epoch_now, GuardConfig, OpState, ProbeEngine};
 use aura::singbox_proc::ProcPaths;
 use aura::stats::{Stats, StatsStore};
@@ -120,6 +121,17 @@ async fn run() -> anyhow::Result<()> {
         paths,
         Arc::clone(&db) as Arc<dyn DbSettings>,
     ));
+    let mgr_for_clash = Arc::clone(&mgr);
+    let relay_rotator = Arc::new(ClashRelayRotator::new(
+        Arc::clone(&db),
+        Arc::new(move || (mgr_for_clash.clash_base(), mgr_for_clash.get_clash_secret())),
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new()),
+    ));
+    let relay_gateway = Arc::new(RelayGateway::new(Arc::clone(&relay_rotator) as _));
+    mgr.set_relay_gateway(Arc::clone(&relay_gateway));
     let cfg: Arc<dyn ConfigService> =
         Arc::new(ConfigAdapter::new(Arc::clone(&mgr), Arc::clone(&db)));
 
@@ -186,6 +198,14 @@ async fn run() -> anyhow::Result<()> {
         .with_op(op),
     );
     let prober: Arc<dyn Prober> = Arc::clone(&engine) as Arc<dyn Prober>;
+    {
+        let engine_hook = Arc::clone(&engine);
+        let stats_hook = Arc::clone(&stats);
+        relay_rotator.add_switch_hook(move |relay_id, target_tag| {
+            engine_hook.note_manual_switch(relay_id);
+            stats_hook.set_relay_now(&format!("relay-auto-{relay_id}"), target_tag);
+        });
+    }
 
     let auth_disabled = std::env::var("AUTH_DISABLED")
         .map(|v| v.trim() == "1")
@@ -202,8 +222,18 @@ async fn run() -> anyhow::Result<()> {
     .with_static_dir(static_dir)
     .with_auth_disabled(auth_disabled);
 
+    let subs_store = Arc::clone(&state.subs_store);
+    let subs_applier = Arc::clone(&state.applier);
+    let subs_fetcher = Arc::clone(&state.fetcher);
+
     spawn_stats_loops(Arc::clone(&stats), Arc::clone(&cfg), Arc::clone(&db));
-    spawn_scheduler_loops(Arc::clone(&engine), Arc::clone(&mgr));
+    spawn_scheduler_loops(
+        Arc::clone(&engine),
+        Arc::clone(&mgr),
+        subs_store,
+        subs_applier,
+        subs_fetcher,
+    );
 
     let port = panel.port.clamp(1, 65535) as u16;
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
@@ -218,7 +248,13 @@ async fn run() -> anyhow::Result<()> {
 }
 
 /// 后台任务，逐一对齐 Python backend/scheduler.py 里的守护与探活循环。
-fn spawn_scheduler_loops(engine: Arc<ProbeEngine>, mgr: Arc<ConfigManager>) {
+fn spawn_scheduler_loops(
+    engine: Arc<ProbeEngine>,
+    mgr: Arc<ConfigManager>,
+    subs_store: Arc<dyn aura::subs_proxy::SubsStore>,
+    subs_applier: Arc<dyn aura::subs_proxy::ConfigApplier>,
+    subs_fetcher: Arc<dyn aura::subscription_fetch::SubscriptionFetcher>,
+) {
     // fast loop：进程守护 + fd 泄漏回收（Python _guard_loop）
     let guard_cfg = GuardConfig::default();
     tokio::spawn(async move {
@@ -238,7 +274,37 @@ fn spawn_scheduler_loops(engine: Arc<ProbeEngine>, mgr: Arc<ConfigManager>) {
         Arc::clone(&engine),
         Arc::clone(&stop),
     ));
-    tokio::spawn(scheduler::enrich_loop(Arc::clone(&engine), stop));
+    tokio::spawn(scheduler::enrich_loop(
+        Arc::clone(&engine),
+        Arc::clone(&stop),
+    ));
+
+    // 订阅自动刷新循环（对应 Python _sub_refresh_loop，按 SUB_REFRESH_INTERVAL 周期检查 autoRefresh）
+    let sub_db = Arc::clone(engine.db());
+    tokio::spawn(async move {
+        let mut tick = periodic(Duration::from_secs_f64(scheduler::SUB_REFRESH_INTERVAL));
+        // 跳过启动时刻的立即触发，首个周期后再自动刷新。
+        tick.tick().await;
+        loop {
+            tick.tick().await;
+            let enabled = sub_db
+                .get_setting("system")
+                .ok()
+                .map(|s| aura::ipinfo::truthy(s.get("autoRefresh")))
+                .unwrap_or(false);
+            if !enabled {
+                continue;
+            }
+            let _ = aura::subs_proxy::refresh_subs(
+                subs_store.as_ref(),
+                subs_applier.as_ref(),
+                subs_fetcher.as_ref(),
+                None,
+                true,
+            )
+            .await;
+        }
+    });
 }
 
 /// 后台任务，逐一对齐 Python backend/stats.py 里的四个循环。
@@ -251,6 +317,52 @@ fn spawn_stats_loops(stats: Arc<Stats>, cfg: Arc<dyn ConfigService>, db: Arc<Db>
             loop {
                 tick.tick().await;
                 stats.broadcast_once(epoch_now());
+            }
+        });
+    }
+
+    // 实时 /traffic 流：消费 clash API 瞬时上下行速率（Python _traffic_reader）
+    {
+        let stats = Arc::clone(&stats);
+        let cfg = Arc::clone(&cfg);
+        tokio::spawn(async move {
+            let client = reqwest::Client::new();
+            loop {
+                if !cfg.is_running() {
+                    stats.reset_global_rate();
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    continue;
+                }
+                let url = format!("{}/traffic", cfg.clash_base().trim_end_matches('/'));
+                let mut req = client.get(url);
+                if let Some(secret) = cfg.clash_secret() {
+                    req = req.header("authorization", format!("Bearer {secret}"));
+                }
+                match req.send().await {
+                    Ok(mut resp) if resp.status().is_success() => {
+                        let mut buf = String::new();
+                        while let Ok(Ok(Some(chunk))) =
+                            tokio::time::timeout(Duration::from_secs(10), resp.chunk()).await
+                        {
+                            buf.push_str(&String::from_utf8_lossy(&chunk));
+                            while let Some(pos) = buf.find('\n') {
+                                let line = buf[..pos].trim().to_string();
+                                buf.drain(..=pos);
+                                if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                                    let up = v.get("up").and_then(|x| x.as_u64()).unwrap_or(0);
+                                    let down = v.get("down").and_then(|x| x.as_u64()).unwrap_or(0);
+                                    stats.set_global_rate(up, down);
+                                }
+                            }
+                            if buf.len() > 64 * 1024 {
+                                buf.clear();
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                stats.reset_global_rate();
+                tokio::time::sleep(Duration::from_secs(2)).await;
             }
         });
     }
@@ -268,7 +380,12 @@ fn spawn_stats_loops(stats: Arc<Stats>, cfg: Arc<dyn ConfigService>, db: Arc<Db>
                     continue;
                 }
                 let secret = cfg.clash_secret();
-                let conns = fetch_connections(&client, &cfg.clash_base(), secret.as_deref()).await;
+                // 采样异常时跳过本轮，绝不把空列表喂给 sample_and_persist（否则清空 conn_state 导致双倍计费）。
+                let Some(conns) =
+                    fetch_connections(&client, &cfg.clash_base(), secret.as_deref()).await
+                else {
+                    continue;
+                };
                 stats.sample_and_persist(&conns);
             }
         });
@@ -350,29 +467,26 @@ fn spawn_stats_loops(stats: Arc<Stats>, cfg: Arc<dyn ConfigService>, db: Arc<Db>
     }
 }
 
-/// 读 clash /connections；任何异常都收敛成空列表（对齐 Python 的容错口径）。
+/// 读 clash /connections；网络/HTTP/解析失败返回 None，避免误清空 conn_state 导致流量重复累加。
 async fn fetch_connections(
     client: &reqwest::Client,
     base: &str,
     secret: Option<&str>,
-) -> Vec<Value> {
+) -> Option<Vec<Value>> {
     let url = format!("{}/connections", base.trim_end_matches('/'));
     let mut req = client.get(url).timeout(Duration::from_secs(3));
     if let Some(secret) = secret {
         req = req.header("authorization", format!("Bearer {secret}"));
     }
-    let Ok(resp) = req.send().await else {
-        return Vec::new();
-    };
+    let resp = req.send().await.ok()?;
     if !resp.status().is_success() {
-        return Vec::new();
+        return None;
     }
-    match resp.json::<Value>().await {
-        Ok(body) => body
-            .get("connections")
+    let body = resp.json::<Value>().await.ok()?;
+    Some(
+        body.get("connections")
             .and_then(|v| v.as_array())
             .cloned()
             .unwrap_or_default(),
-        Err(_) => Vec::new(),
-    }
+    )
 }

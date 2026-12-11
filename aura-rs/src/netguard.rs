@@ -283,7 +283,13 @@ impl Guard {
             return (Kind::None, String::new());
         }
         if server == LOOPBACK || server == LOOPBACK_V6 {
-            return (Kind::None, String::new()); // 已经是回环，无需处理
+            if inbound_ports.iter().any(|p| *p != 0 && *p == server_port) {
+                return (
+                    Kind::Loop,
+                    format!("{server}:{server_port} 命中本面板入站端口，回环自引用"),
+                );
+            }
+            return (Kind::None, String::new()); // 非入站端口的回环服务，无需改写
         }
         let resolved = self.resolve(server);
         if resolved.is_empty() {
@@ -921,5 +927,19 @@ mod tests {
         assert_eq!(Kind::None.as_str(), "");
         assert_eq!(Kind::Loop.as_str(), "loop");
         assert_eq!(Kind::Hairpin.as_str(), "hairpin");
+    }
+
+    #[test]
+    fn loopback_literal_hitting_inbound_port_is_loop() {
+        let (mut guard, _) = guard_with(true);
+        assert_eq!(
+            guard.classify("127.0.0.1", 52001, &[52001], &[]).0,
+            Kind::Loop
+        );
+        assert_eq!(guard.classify("::1", 52001, &[52001], &[]).0, Kind::Loop);
+        assert_eq!(
+            guard.classify("127.0.0.1", 40000, &[52001], &[]).0,
+            Kind::None
+        );
     }
 }

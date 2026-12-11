@@ -368,6 +368,7 @@ async def _probe_nodes_inner(ids: Optional[List[str]] = None, all_: bool = True,
                 # update_node_probe 已在同一 SQL 中保留在线状态与旧 ping。
                 old_ping = int(node.get("ping") or 0)
                 res["status"] = "online"
+                res["_grace_preserved"] = True
                 if node.get("ping") is not None:
                     res["ping"] = old_ping
                 res["error"] = f"连续失败 {fails} 次，未达离线容差 {offline_grace} 次，保持在线"
@@ -406,6 +407,8 @@ async def _probe_nodes_inner(ids: Optional[List[str]] = None, all_: bool = True,
         await _sync_relay_exits_after_probe(results)
     except Exception:
         pass
+    for r in results:
+        r.pop("_grace_preserved", None)
     return results + skipped
 
 
@@ -422,12 +425,15 @@ async def _sync_relay_exits_after_probe(probe_results: Optional[List[Dict[str, A
     import httpx
 
     settings = db.get_setting("system", {}) or {}
+    random_enabled = bool(settings.get("randomRotateEnabled"))
     sticky_enabled = bool(settings.get("stickyEnabled"))
     sticky_timeout = (settings.get("stickyTimeout") or "5m").strip().lower()
     # 解析粘滞时长（30s / 5m / 10m / 1h）
     try:
         unit = sticky_timeout[-1]
         val = float(sticky_timeout[:-1])
+        if not (val >= 0 and val < float("inf")):
+            raise ValueError("non-finite")
         if unit == "s":
             sticky_sec = val
         elif unit == "m":
@@ -461,9 +467,11 @@ async def _sync_relay_exits_after_probe(probe_results: Optional[List[Dict[str, A
             pass
         return None
 
-    # 本轮结果（包含失败）按 tag 缓存；同一个节点不随 relay 数量重复测。
-    delay_cache = {r["tag"]: r.get("ping", 0) if r.get("status") == "online" else None
-                   for r in (probe_results or []) if r.get("tag")}
+    # 本轮结果（包含失败）按 tag 缓存；宽限期内保留 online 的失败节点视为不可达，不参与最优出口竞争。
+    delay_cache = {
+        r["tag"]: (r.get("ping", 0) if (r.get("status") == "online" and not r.get("_grace_preserved")) else None)
+        for r in (probe_results or []) if r.get("tag")
+    }
     generation = cm.operation_generation()
     sem = asyncio.Semaphore(PROBE_CONCURRENCY)
     async with httpx.AsyncClient(timeout=10.0) as client:
@@ -489,8 +497,12 @@ async def _sync_relay_exits_after_probe(probe_results: Optional[List[Dict[str, A
             if not targets:
                 continue
             cur = await _current(rd_tag, client)
-            # 粘滞期内：保持当前出口（当前出口必须仍在本组可达池，否则强制切换）
-            if sticky_enabled and cur and cur in targets:
+            cur_alive = cur is not None and delay_cache.get(cur) is not None
+            # 随机轮询开启且当前出口存活时，不覆盖随机出口；失效时允许故障转移。
+            if random_enabled and cur and cur in targets and cur_alive:
+                continue
+            # 粘滞期内：当前出口仍在本组且可达才保持，失效立即切换。
+            if sticky_enabled and cur and cur in targets and cur_alive:
                 last = _relay_switch_time.get(rd["id"], 0)
                 if time.time() - last < sticky_sec:
                     continue

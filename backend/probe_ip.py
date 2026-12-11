@@ -76,8 +76,10 @@ def _read_ip(sock: socket.socket, request: bytes) -> Optional[str]:
         buf += chunk
         if len(buf) > MAX_RESPONSE:
             break
-        if b"\r\n\r\n" in buf and len(buf.split(b"\r\n\r\n", 1)[1]) >= MIN_BODY:
-            break
+        if b"\r\n\r\n" in buf:
+            body_part = buf.split(b"\r\n\r\n", 1)[1]
+            if b"\n" in body_part and len(body_part) >= MIN_BODY:
+                break
 
     _, sep, body = buf.partition(b"\r\n\r\n")
     if not sep:

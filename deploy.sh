@@ -360,7 +360,7 @@ fi
 
 DEPLOY_SUCCEEDED=1
 NEED_ROLLBACK=0
-rm -f "$CONF_BAK"
+[ -n "$CONF_BAK" ] && rm -f "$CONF_BAK"
 cleanup_panel_db_backup
 trap - EXIT
 

@@ -9,6 +9,7 @@ pub mod ipinfo;
 pub mod netguard;
 pub mod panel_config;
 pub mod probe_ip;
+pub mod relay_gateway;
 pub mod scheduler;
 pub mod singbox_proc;
 pub mod stats;

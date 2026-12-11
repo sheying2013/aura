@@ -369,7 +369,7 @@ fn parse_link_inner(line: &str) -> Option<SubParseNode> {
             if !found {
                 return None;
             }
-            let (method, password) = if cred.contains(':') && !cred.starts_with("aes") {
+            let (method, password) = if cred.contains(':') {
                 match cred.split_once(':') {
                     Some((method, password)) => (method.to_string(), password.to_string()),
                     None => return None,
@@ -532,22 +532,28 @@ fn parse_link_inner(line: &str) -> Option<SubParseNode> {
         if cred.is_empty() || hostport.is_empty() {
             return None;
         }
-        let (host, found, port_and_query) = rpartition(&hostport, ':');
-        if !found {
-            return None;
-        }
         let mut params: Map<String, Value> = Map::new();
-        let port_text = match port_and_query.split_once('?') {
-            Some((port_text, query)) => {
+        let authority = match hostport.split_once('?') {
+            Some((auth_part, query)) => {
                 for kv in query.split('&') {
                     if let Some((key, value)) = kv.split_once('=') {
                         params.insert(key.to_string(), Value::String(unquote(value)));
                     }
                 }
-                port_text.to_string()
+                auth_part
             }
-            None => port_and_query,
+            None => hostport.as_str(),
         };
+        let authority = authority.trim_end_matches('/');
+        let (raw_host, found, port_text) = rpartition(authority, ':');
+        if !found {
+            return None;
+        }
+        let host = raw_host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(&raw_host)
+            .to_string();
         let port = parse_port(&port_text)?;
         let mut config = Map::new();
         config.insert("server".to_string(), json!(host));
@@ -1019,6 +1025,8 @@ pub fn parse_clash_yaml(content: &str) -> Vec<SubParseNode> {
                         inner += 1;
                     }
                     sub.insert("headers".to_string(), Value::Object(headers));
+                    cursor = inner;
+                    continue;
                 } else {
                     sub.insert(key, Value::String(value));
                 }
@@ -2506,5 +2514,50 @@ proxies:\n\
             assert!(!node["name"].as_str().unwrap_or("").is_empty());
         }
         println!("支持协议清单冒烟：{protocols:?}");
+    }
+
+    #[test]
+    fn parse_link_plaintext_ss_aes_and_vless_colon_in_query() {
+        let ss = parse_link("ss://aes-256-gcm:mysecret@1.2.3.4:8388#PlainSS").expect("ss");
+        assert_eq!(ss.raw_config["method"], json!("aes-256-gcm"));
+        assert_eq!(ss.raw_config["password"], json!("mysecret"));
+        assert_eq!(ss.raw_config["server"], json!("1.2.3.4"));
+        assert_eq!(ss.raw_config["server_port"], json!(8388));
+
+        let vless = parse_link(
+            "vless://uuid-1@example.com:443?type=ws&host=cdn.example.com:443&sni=sni.example.com#ColonQ",
+        )
+        .expect("vless");
+        assert_eq!(vless.raw_config["server"], json!("example.com"));
+        assert_eq!(vless.raw_config["server_port"], json!(443));
+        assert_eq!(
+            vless.raw_config["tls"]["server_name"],
+            json!("sni.example.com")
+        );
+    }
+
+    #[test]
+    fn parse_clash_yaml_ws_headers_does_not_leak_keys_into_transport() {
+        let yaml = r#"
+proxies:
+  - name: ws-node
+    type: vmess
+    server: 1.2.3.4
+    port: 443
+    uuid: 11111111-1111-1111-1111-111111111111
+    network: ws
+    ws-opts:
+      path: /ws
+      headers:
+        Host: example.com
+        User-Agent: CustomUA
+"#;
+        let nodes = parse_content(yaml);
+        assert_eq!(nodes.len(), 1);
+        let tr = &nodes[0]["rawConfig"]["transport"];
+        assert_eq!(tr["type"], json!("ws"));
+        assert_eq!(tr["path"], json!("/ws"));
+        assert_eq!(tr["headers"]["Host"], json!("example.com"));
+        assert!(tr.get("User-Agent").is_none());
     }
 }

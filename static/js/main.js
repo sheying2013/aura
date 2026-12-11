@@ -817,11 +817,26 @@ async function applyConfigSilent() {
     }
 }
 
+function resetLoginButton() {
+    const btn = document.querySelector('.btn-login');
+    if (btn) {
+        btn.innerText = 'INITIALIZE LINK';
+        btn.disabled = false;
+        btn.style.opacity = '';
+        btn.style.background = '';
+        btn.style.color = '';
+    }
+}
+
+let sseReconnectTimer = null;
+
 function showLoginScreen(show) {
     const loginScreen = document.getElementById('login-screen');
     if (show) {
         if (uptimeTimer) { clearInterval(uptimeTimer); uptimeTimer = null; }
+        if (sseReconnectTimer) { clearTimeout(sseReconnectTimer); sseReconnectTimer = null; }
         if (sseSource) { sseSource.close(); sseSource = null; }
+        resetLoginButton();
         document.body.classList.add('locked');
         if (loginScreen) loginScreen.classList.remove('hidden');
     } else {
@@ -905,6 +920,7 @@ async function doLogin() {
         if (passEl) passEl.value = '';
 
         setTimeout(() => {
+            resetLoginButton();
             if (data.passwordChangeRequired) {
                 showLoginScreen(false);
                 const pwdOverlay = document.getElementById('pwd-modal');
@@ -978,6 +994,8 @@ async function doChangePassword(isFirst) {
             loadAllData();
             startUptimeTimer();
         } else {
+            // 改密会吊销旧 token，立即用新 token 重连 SSE
+            startTrafficSSE();
             if (errEl) {
                 errEl.style.color = 'var(--success)';
                 errEl.textContent = '密码修改成功！';
@@ -1663,7 +1681,8 @@ async function exportSingleNode(nodeId) {
     }
     updateExportSkipHint(0, exportType);
     const headerPrefix = exportType === 'original' ? '# 原始节点链接导出\n' : '';
-    const text = `${headerPrefix}# 节点: ${node.name.replace(/[\r\n]+/g, ' ')} | 协议: ${(node.protocol || '').toUpperCase()}${exportType === 'original' ? ' | 原始链接' : ''}\n${uriLines.join('\n')}`;
+    const safeName = String(node.name || '').replace(/[\r\n]+/g, ' ');
+    const text = `${headerPrefix}# 节点: ${safeName} | 协议: ${(node.protocol || '').toUpperCase()}${exportType === 'original' ? ' | 原始链接' : ''}\n${uriLines.join('\n')}`;
     const area = document.getElementById('export-text-area');
     if (area) {
         area.value = text;
@@ -1858,7 +1877,15 @@ function handleEditRawProtoChange() {
     if (flowGroup) flowGroup.style.display = (p === 'vless') ? 'block' : 'none';
     if (secGroup) secGroup.style.display = (p === 'vmess') ? 'block' : 'none';
     if (passSniGroup) passSniGroup.style.display = (p === 'trojan' || p === 'hysteria2' || p === 'tuic') ? 'flex' : 'none';
-    if (genPassGroup) genPassGroup.style.display = (p === 'trojan' || p === 'hysteria2') ? 'block' : 'none';
+    if (genPassGroup) genPassGroup.style.display = (p === 'trojan' || p === 'hysteria2' || p === 'tuic') ? 'block' : 'none';
+}
+
+function normalizeEditProto(proto) {
+    const p = String(proto || 'socks5').trim().toLowerCase();
+    if (p === 'ss') return 'shadowsocks';
+    if (p === 'socks') return 'socks5';
+    if (p === 'https') return 'http';
+    return p || 'socks5';
 }
 
 function fillEditRawFieldsFromConfig(proto, raw) {
@@ -1925,10 +1952,11 @@ async function handleParseEditRawLink() {
         const parsed = nodes[0];
         const raw = parsed.rawConfig || {};
 
-        // 填入协议
+        // 填入协议（归一化 ss/socks/https 别名，避免 select 失配变空）
         const protoEl = document.getElementById('edit-raw-protocol');
-        if (protoEl && parsed.protocol) {
-            protoEl.value = parsed.protocol;
+        const normalizedProto = normalizeEditProto(parsed.protocol || 'socks5');
+        if (protoEl) {
+            protoEl.value = normalizedProto;
         }
         // 如果备注名称还是默认值或者用户想更新，可更新节点名称
         const nameEl = document.getElementById('edit-node-name');
@@ -1936,7 +1964,7 @@ async function handleParseEditRawLink() {
             nameEl.value = parsed.name;
         }
 
-        fillEditRawFieldsFromConfig(parsed.protocol || 'socks5', raw);
+        fillEditRawFieldsFromConfig(normalizedProto, raw);
 
         // 刷新 JSON
         const jsonEl = document.getElementById('edit-raw-json');
@@ -1977,10 +2005,10 @@ function openEditNodeModal(id) {
     if (entryEl) entryEl.value = node.entryProto || 'mixed';
     if (ssPassEl) ssPassEl.value = node.ssPass || '';
 
-    // 原始节点配置初始化
+    // 原始节点配置初始化（归一化 ss/socks/https 别名，避免 select 匹配不到选项导致保存成空协议）
     const raw = (node.rawConfig && typeof node.rawConfig === 'object') ? node.rawConfig : {};
     const protoEl = document.getElementById('edit-raw-protocol');
-    const proto = (node.protocol || raw.type || 'socks5').toLowerCase();
+    const proto = normalizeEditProto(node.protocol || raw.type || 'socks5');
     if (protoEl) protoEl.value = proto;
 
     fillEditRawFieldsFromConfig(proto, raw);
@@ -2142,10 +2170,15 @@ async function handleSaveNodeEdit() {
     }
 
     // 原始上游节点参数
-    const rawProto = document.getElementById('edit-raw-protocol').value;
+    const rawProto = normalizeEditProto(document.getElementById('edit-raw-protocol').value);
     const rawServer = document.getElementById('edit-raw-server').value.trim();
     const rawPortVal = document.getElementById('edit-raw-port').value.trim();
     const rawPort = parseInt(rawPortVal, 10);
+
+    if (!rawProto) {
+        if (errEl) errEl.textContent = '请选择有效的原始节点协议';
+        return;
+    }
 
     if (!rawServer) {
         if (errEl) errEl.textContent = '原始服务器地址不能为空 (IP 或域名)';
@@ -2176,6 +2209,9 @@ async function handleSaveNodeEdit() {
     // 表单字段优先级高于手动 JSON
     rawConfigPatch.server = rawServer;
     rawConfigPatch.server_port = rawPort;
+    // 编辑过上游字段后清空旧的 rawConfig.uri（显式置空串覆盖后端浅合并），
+    // 确保「导出原始链接」根据最新配置重构，不再导出过期链接。
+    rawConfigPatch.uri = '';
     // 清理可能导致冲突的别名
     if ('address' in rawConfigPatch && rawConfigPatch.address !== rawServer) rawConfigPatch.address = rawServer;
     if ('port' in rawConfigPatch && rawConfigPatch.port !== rawPort) rawConfigPatch.port = rawPort;
@@ -2228,8 +2264,17 @@ async function handleSaveNodeEdit() {
     } else if (p === 'tuic') {
         const uuid = document.getElementById('edit-raw-uuid').value.trim();
         const pw = document.getElementById('edit-raw-generic-pass').value.trim();
+        const sni = document.getElementById('edit-raw-sni').value.trim();
         if (uuid) rawConfigPatch.uuid = uuid;
-        if (pw) rawConfigPatch.password = pw;
+        rawConfigPatch.password = pw;
+        if (sni) {
+            rawConfigPatch.sni = sni;
+            if (!rawConfigPatch.tls || typeof rawConfigPatch.tls !== 'object') {
+                rawConfigPatch.tls = { enabled: true, server_name: sni };
+            } else {
+                rawConfigPatch.tls.server_name = sni;
+            }
+        }
     }
 
     try {
@@ -2414,12 +2459,14 @@ function exportLinkLines(node, vpsIp, protoSel) {
     const lines = [];
     const host = vpsIp.includes(':') && !vpsIp.startsWith('[') ? `[${vpsIp}]` : vpsIp;
     if ((node.entryProto || 'mixed') === 'ss') {
+        if (protoSel === 'socks5' || protoSel === 'http') return lines;
         const pass = node.ssPass || node.authPass || 'relaypass';
         const bytes = new TextEncoder().encode('aes-256-gcm:' + pass);
         const userinfo = btoa(Array.from(bytes, b => String.fromCharCode(b)).join('')).replace(/=/g, '');
         lines.push(`ss://${userinfo}@${host}:${node.port}#${encodeURIComponent(node.name || 'ss')}`);
         return lines;
     }
+    if (protoSel === 'ss') return lines;
     const base = `${encodeURIComponent(node.authUser || 'user')}:${encodeURIComponent(node.authPass || 'pass')}@${host}:${node.port}`;
     if (protoSel !== 'http') lines.push(`socks5://${base}`);
     if (protoSel !== 'socks5') lines.push(`http://${base}`);
@@ -2608,7 +2655,7 @@ function reconstructOriginalUri(node) {
     if (proto === 'tuic') {
         const uuid = (raw.uuid || '').trim();
         const password = (raw.password || '').trim();
-        if (!uuid || !password) return null;
+        if (!uuid) return null;
         const params = [];
         const sni = (raw.sni || (raw.tls && raw.tls.server_name) || '').trim();
         if (sni) params.push(`sni=${encodeURIComponent(sni)}`);
@@ -3093,11 +3140,13 @@ function startTrafficSSE() {
     // 登出/401 后（token 清空）不建连接——否则 onerror 5s 定时器窗口内登出
     // 会发出一次无 token 的 401 SSE 请求（纯浪费）
     if (!authToken) return;
+    if (sseReconnectTimer) { clearTimeout(sseReconnectTimer); sseReconnectTimer = null; }
     if (sseSource) { sseSource.close(); sseSource = null; }
     try {
         const url = `/api/stats/stream${authToken ? '?token=' + encodeURIComponent(authToken) : ''}`;
-        sseSource = new EventSource(url);
-        sseSource.onmessage = (e) => {
+        const source = new EventSource(url);
+        sseSource = source;
+        source.onmessage = (e) => {
             try {
                 const data = JSON.parse(e.data);
                 if (data.type === 'traffic') {
@@ -3163,21 +3212,25 @@ function startTrafficSSE() {
                 }
             } catch (err) { }
         };
-        sseSource.onerror = () => {
-            if (sseSource) sseSource.close();
-            sseSource = null;
+        source.onerror = () => {
+            source.close();
+            if (sseSource === source) sseSource = null;
             if (!authToken) return; // 登出/401 后不再重连
+            const scheduleReconnect = () => {
+                if (!authToken || sseReconnectTimer) return;
+                sseReconnectTimer = setTimeout(() => {
+                    sseReconnectTimer = null;
+                    startTrafficSSE();
+                }, 5000);
+            };
             // SSE 断流可能是网络抖动（重连）或 token 失效（容器重启后内存 token 清空）。
             // EventSource onerror 拿不到状态码，用 /api/auth/check 探测：401 时 api() 会
             // 清 token + 回登录页（authToken 变空），这里 return 停止死循环重连；
             // 探测失败（网络错误）或 200 → 5s 后重连（网络抖动自愈）。
             api('/api/auth/check').then(() => {
-                if (!authToken) return;
-                setTimeout(startTrafficSSE, 5000);
+                scheduleReconnect();
             }).catch(() => {
-                // 网络错误（fetch 失败，非 401）→ 抖动自愈重连；token 仍有效则继续
-                if (!authToken) return;
-                setTimeout(startTrafficSSE, 5000);
+                scheduleReconnect();
             });
         };
     } catch (err) { }
@@ -3448,7 +3501,7 @@ async function loadSettings() {
             if (el) el.checked = !!val;
         };
 
-        setVal('setting-inbound-port', s.inboundPort || 2080);
+        setVal('setting-inbound-port', s.inboundPort ?? 2080);
         setVal('setting-clash-port', s.clashPort || 9095);
         setVal('setting-probe-interval', Math.max(10, s.probeInterval || 30));
         setVal('setting-log-level', s.logLevel || 'info');
@@ -3472,8 +3525,9 @@ async function saveSystemSettings() {
     const reservedStr = getVal('setting-reserved-ports');
     const reservedPorts = reservedStr.split(/[\n,]+/).map(p => parseInt(p.trim())).filter(p => !isNaN(p));
 
+    const parsedInboundPort = parseInt(getVal('setting-inbound-port'), 10);
     const payload = {
-        inboundPort: parseInt(getVal('setting-inbound-port')) || 2080,
+        inboundPort: Number.isNaN(parsedInboundPort) ? 2080 : parsedInboundPort,
         clashPort: parseInt(getVal('setting-clash-port')) || 9095,
         probeInterval: Math.max(10, parseInt(getVal('setting-probe-interval')) || 30),
         logLevel: getVal('setting-log-level') || 'info',
@@ -3618,6 +3672,7 @@ function renderRelayDomains() {
         const ed = relayEditState[rd.id] || { domain: rd.domain, port: rd.port, authUser: rd.authUser, authPass: rd.authPass, groups: [...(rd.groups || [])] };
         const dirty = relayDirty.has(rd.id);
         const uri = `socks5://${ed.authUser || ''}:${ed.authPass || ''}@${ed.domain}:${ed.port}`;
+        const rotateUri = `socks5://${ed.authUser || ''}:${ed.authPass || ''}-1@${ed.domain}:${ed.port}`;
         return `<div id="relay-card-${escapeHtml(rd.id)}" style="border:1px solid rgba(180,165,140,.18); border-radius:8px; padding:14px 16px; background:rgba(11,15,20,.5);">
             <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
                 <span class="relay-card-title" style="font-weight:600; font-size:15px;">域名 ${idx + 1}${dirty ? '<span class="relay-dirty-tag" style="color:#e0b84f; font-size:11px;"> (未保存)</span>' : ''}</span>
@@ -3643,10 +3698,17 @@ function renderRelayDomains() {
                         <input type="checkbox" ${(ed.groups || []).includes(g) ? 'checked' : ''} onchange="relayEditGroup(${inlineJsArg(rd.id)},${inlineJsArg(g)},this.checked)"> ${escapeHtml(g)}
                     </label>`).join('')}
             </div>
-            <div style="margin-top:10px; display:flex; align-items:center; gap:8px; font-family: var(--font-mono); font-size:11px; opacity:0.8;">
+            <div style="margin-top:10px; display:flex; align-items:center; gap:8px; font-family: var(--font-mono); font-size:11px; opacity:0.85;">
+                <span style="opacity:0.65; flex-shrink:0;">常规入口：</span>
                 <span class="relay-uri-text" style="word-break:break-all;">${escapeHtml(uri)}</span>
                 <button class="btn-action" onclick="copyToClipboard(this.previousElementSibling.textContent)">复制</button>
             </div>
+            <div style="margin-top:6px; display:flex; align-items:center; gap:8px; font-family: var(--font-mono); font-size:11px; opacity:0.85;">
+                <span style="color:var(--gold, #c8b89a); opacity:0.85; flex-shrink:0;">切IP触发：</span>
+                <span class="relay-rotate-uri-text" style="word-break:break-all; color:var(--gold, #c8b89a);">${escapeHtml(rotateUri)}</span>
+                <button class="btn-action" onclick="copyToClipboard(this.previousElementSibling.textContent)">复制切IP</button>
+            </div>
+            <div style="margin-top:4px; font-size:11px; opacity:0.5;">请求一次切IP链接即自动切换至下一存活节点（兼容密码后缀 -1 / -next / %2F1，切换后常规入口保持新IP）</div>
         </div>`;
     }).join('');
 }
@@ -3657,9 +3719,7 @@ function relayEditField(id, field, val) {
     if (!rd) return;
     const ed = relayEditState[id] || (relayEditState[id] = { domain: rd.domain, port: rd.port, authUser: rd.authUser, authPass: rd.authPass, groups: [...(rd.groups || [])] });
     if (field === 'port') {
-        const p = parseInt(val, 10);
-        if (!p || p < 1024 || p > 65535) { addLog('WARN', '端口无效（1024-65535），已保留原值'); return; }
-        ed.port = p;
+        ed.port = val;
     } else {
         ed[field] = val;
     }
@@ -3684,6 +3744,8 @@ function relayEditField(id, field, val) {
         }
         const uriEl = card.querySelector('.relay-uri-text');
         if (uriEl) uriEl.textContent = `socks5://${ed.authUser || ''}:${ed.authPass || ''}@${ed.domain}:${ed.port}`;
+        const rotUriEl = card.querySelector('.relay-rotate-uri-text');
+        if (rotUriEl) rotUriEl.textContent = `socks5://${ed.authUser || ''}:${ed.authPass || ''}-1@${ed.domain}:${ed.port}`;
     }
 }
 

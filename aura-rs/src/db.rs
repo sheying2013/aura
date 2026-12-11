@@ -405,6 +405,7 @@ fn used_ports(conn: &Connection) -> Result<HashSet<i64>> {
             }
         }
     }
+    let mut clash_port = crate::config_manager::DEFAULT_CLASH_PORT;
     if let Some(raw) = setting_raw(conn, "system")? {
         if let Ok(Value::Object(s)) = serde_json::from_str::<Value>(&raw) {
             if let Some(arr) = s.get("reservedPorts").and_then(|v| v.as_array()) {
@@ -414,8 +415,15 @@ fn used_ports(conn: &Connection) -> Result<HashSet<i64>> {
                     }
                 }
             }
+            if let Some(cp) = parse_port(s.get("clashPort"), false) {
+                clash_port = cp;
+            }
+            if let Some(ip) = parse_port(s.get("inboundPort"), false) {
+                used.insert(ip);
+            }
         }
     }
+    used.insert(clash_port);
     Ok(used)
 }
 
@@ -1040,6 +1048,8 @@ impl Db {
         };
         let mut db_used = used_ports(&tx)?;
 
+        let mut batch_sub_seen: HashSet<(String, String, i64)> = HashSet::new();
+
         for nd in nodes {
             let mut nd = nd.clone();
             if nd
@@ -1142,6 +1152,15 @@ impl Db {
                 // 已删除节点指纹：订阅刷新时不重复导入（只算 skipped，不算 duplicate）。
                 if let Some(sub) = sub_id.as_deref() {
                     if deleted_fps.contains(&format!("{sub}|{srv}|{sp}")) {
+                        result.skipped += 1;
+                        continue;
+                    }
+                }
+                // 同批同订阅去重：防止同一份订阅返回多条相同 server:port 被重复分配端口；
+                // 同时保留不同 subId 刷新时各自独立的语义。
+                if let Some(sub) = sub_id.as_deref() {
+                    if !batch_sub_seen.insert((sub.to_string(), srv.clone(), sp)) {
+                        result.duplicate += 1;
                         result.skipped += 1;
                         continue;
                     }
@@ -1601,21 +1620,25 @@ impl Db {
         Ok(())
     }
 
-    /// 批量累计流量：整批只持锁。
+    /// 批量累计流量：整批在单事务内原子提交。
     pub fn add_traffic_batch(&self, deltas: &HashMap<String, (i64, i64)>) -> Result<()> {
         if deltas.is_empty() {
             return Ok(());
         }
-        let conn = self.lock();
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
         let now = now_ms();
-        let mut st = conn.prepare(
-            "UPDATE nodes SET up_traffic=up_traffic+?, down_traffic=down_traffic+?, updated_at=? WHERE id=?",
-        )?;
-        for (nid, (up, down)) in deltas {
-            let upv: i64 = (*up).max(0);
-            let downv: i64 = (*down).max(0);
-            st.execute(params![upv, downv, now, nid.as_str()])?;
+        {
+            let mut st = tx.prepare(
+                "UPDATE nodes SET up_traffic=up_traffic+?, down_traffic=down_traffic+?, updated_at=? WHERE id=?",
+            )?;
+            for (nid, (up, down)) in deltas {
+                let upv: i64 = (*up).max(0);
+                let downv: i64 = (*down).max(0);
+                st.execute(params![upv, downv, now, nid.as_str()])?;
+            }
         }
+        tx.commit()?;
         Ok(())
     }
 

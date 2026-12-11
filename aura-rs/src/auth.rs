@@ -26,6 +26,7 @@ pub const MAX_FAILURES_PER_KEY: usize = 10;
 pub const MAX_FAILURE_KEYS: usize = 1000;
 pub const PBKDF2_ITERATIONS: u32 = 100_000;
 pub const MIN_PASSWORD_LEN: usize = 6;
+pub const MAX_PASSWORD_LEN: usize = 1024;
 pub const DEFAULT_PASSWORD: &str = "admin";
 
 fn now_secs() -> f64 {
@@ -46,17 +47,17 @@ fn now_millis() -> i64 {
 /// hashlib.pbkdf2_hmac("sha256", ...) 逐字节一致。
 pub fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32, dklen: usize) -> Vec<u8> {
     let iters = iterations.max(1);
+    let base_mac = HmacSha256::new_from_slice(password).expect("hmac accepts any key length");
     let mut out = Vec::with_capacity(dklen);
     let mut block_index: u32 = 1;
     while out.len() < dklen {
-        let mut mac = HmacSha256::new_from_slice(password).expect("hmac accepts any key length");
+        let mut mac = base_mac.clone();
         mac.update(salt);
         mac.update(&block_index.to_be_bytes());
         let mut u = mac.finalize().into_bytes().to_vec();
         let mut t = u.clone();
         for _ in 1..iters {
-            let mut mac =
-                HmacSha256::new_from_slice(password).expect("hmac accepts any key length");
+            let mut mac = base_mac.clone();
             mac.update(&u);
             u = mac.finalize().into_bytes().to_vec();
             for (a, b) in t.iter_mut().zip(u.iter()) {
@@ -250,38 +251,56 @@ impl Auth {
         token
     }
 
-    pub fn login_blocking(&self, username: &str, password: &str, key: &str) -> (Value, bool) {
-        let key = if key.is_empty() { "unknown" } else { key };
-        let mut state = self.state.lock().unwrap();
+    fn check_rate_limited_locked(state: &mut State, key: &str) -> bool {
         let now = now_secs();
-        Self::prune_failures(&mut state, now);
+        Self::prune_failures(state, now);
         let recent = state.failures.get(key).cloned().unwrap_or_default();
-        // 只按本 key 的失败次数判定（key 总数上限只用于约束内存，见 record_failure_locked 的逐出策略）。
-        let limited = if recent.len() >= MAX_FAILURES_PER_KEY {
+        if recent.len() >= MAX_FAILURES_PER_KEY {
             true
         } else {
             recent
                 .last()
                 .map(|t| now - t < FAIL_LOCKOUT_SECONDS)
                 .unwrap_or(false)
+        }
+    }
+
+    pub fn login_blocking(&self, username: &str, password: &str, key: &str) -> (Value, bool) {
+        let key = if key.is_empty() { "unknown" } else { key };
+        {
+            let mut state = self.state.lock().unwrap();
+            if Self::check_rate_limited_locked(&mut state, key) {
+                return (
+                    json!({"ok": false, "error": "尝试过于频繁，请稍后再试"}),
+                    false,
+                );
+            }
+        }
+        // 在锁外执行 DB 读取与 PBKDF2 校验，避免慢哈希阻塞并发 verify_token。
+        let ok = if password.len() > MAX_PASSWORD_LEN {
+            false
+        } else {
+            let auth = self.get_auth();
+            let stored = auth
+                .get("password_hash")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            username == self.get_username() && verify_password(password, &stored)
         };
-        if limited {
+        let mut state = self.state.lock().unwrap();
+        if Self::check_rate_limited_locked(&mut state, key) {
             return (
                 json!({"ok": false, "error": "尝试过于频繁，请稍后再试"}),
                 false,
             );
         }
-        let auth = self.get_auth();
-        let stored = auth
-            .get("password_hash")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        if username != self.get_username() || !verify_password(password, &stored) {
+        if !ok {
             Self::record_failure_locked(&mut state, key);
             return (json!({"ok": false, "error": "用户名或密码错误"}), true);
         }
         let token = Self::issue_token_locked(&mut state);
+        let auth = self.get_auth();
         let change_required = auth
             .get("password_change_required")
             .map(crate::config_manager::is_truthy)
@@ -293,7 +312,58 @@ impl Auth {
     }
 
     pub async fn login(&self, username: &str, password: &str, client_ip: &str) -> Value {
-        let (res, delay) = self.login_blocking(username, password, client_ip);
+        let key = if client_ip.is_empty() {
+            "unknown"
+        } else {
+            client_ip
+        };
+        {
+            let mut state = self.state.lock().unwrap();
+            if Self::check_rate_limited_locked(&mut state, key) {
+                return json!({"ok": false, "error": "尝试过于频繁，请稍后再试"});
+            }
+        }
+        let ok = if password.len() > MAX_PASSWORD_LEN {
+            false
+        } else {
+            let auth = self.get_auth();
+            let stored = auth
+                .get("password_hash")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let expected_user = self.get_username();
+            let user_owned = username.to_string();
+            let pass_owned = password.to_string();
+            tokio::task::spawn_blocking(move || {
+                user_owned == expected_user && verify_password(&pass_owned, &stored)
+            })
+            .await
+            .unwrap_or(false)
+        };
+        let (res, delay) = {
+            let mut state = self.state.lock().unwrap();
+            if Self::check_rate_limited_locked(&mut state, key) {
+                (
+                    json!({"ok": false, "error": "尝试过于频繁，请稍后再试"}),
+                    false,
+                )
+            } else if !ok {
+                Self::record_failure_locked(&mut state, key);
+                (json!({"ok": false, "error": "用户名或密码错误"}), true)
+            } else {
+                let token = Self::issue_token_locked(&mut state);
+                let change_required = self
+                    .get_auth()
+                    .get("password_change_required")
+                    .map(crate::config_manager::is_truthy)
+                    .unwrap_or(false);
+                (
+                    json!({"ok": true, "token": token, "passwordChangeRequired": change_required}),
+                    false,
+                )
+            }
+        };
         if delay {
             tokio::time::sleep(std::time::Duration::from_secs_f64(FAIL_LOCKOUT_SECONDS)).await;
         }
@@ -320,7 +390,18 @@ impl Auth {
     }
 
     pub fn change_password(&self, old_password: &str, new_password: &str) -> Value {
-        let mut state = self.state.lock().unwrap();
+        if old_password.len() > MAX_PASSWORD_LEN {
+            return json!({"ok": false, "error": "旧密码错误"});
+        }
+        if new_password.chars().count() < MIN_PASSWORD_LEN {
+            return json!({"ok": false, "error": "新密码至少 6 位"});
+        }
+        if new_password.len() > MAX_PASSWORD_LEN {
+            return json!({"ok": false, "error": "新密码过长"});
+        }
+        if new_password == old_password {
+            return json!({"ok": false, "error": "新密码不能与旧密码相同"});
+        }
         let mut auth = self.get_auth();
         let stored = auth
             .get("password_hash")
@@ -330,17 +411,10 @@ impl Auth {
         if !verify_password(old_password, &stored) {
             return json!({"ok": false, "error": "旧密码错误"});
         }
-        if new_password.chars().count() < MIN_PASSWORD_LEN {
-            return json!({"ok": false, "error": "新密码至少 6 位"});
-        }
-        if new_password == old_password {
-            return json!({"ok": false, "error": "新密码不能与旧密码相同"});
-        }
+        let new_hash = hash_password(new_password, "");
+        let mut state = self.state.lock().unwrap();
         if let Some(obj) = auth.as_object_mut() {
-            obj.insert(
-                "password_hash".into(),
-                Value::String(hash_password(new_password, "")),
-            );
+            obj.insert("password_hash".into(), Value::String(new_hash));
             obj.insert("password_change_required".into(), Value::Bool(false));
             obj.insert("changed_at".into(), json!(now_millis()));
         }
@@ -635,5 +709,16 @@ mod tests {
         assert_eq!(auth.get_username(), "admin");
         let (res, _) = auth.login_blocking("admin", "admin", "6.6.6.6");
         assert_eq!(res.get("ok").and_then(|v| v.as_bool()), Some(true));
+    }
+
+    #[test]
+    fn oversize_password_rejected_fast_without_dos() {
+        let (_store, auth) = mk();
+        let huge = "a".repeat(MAX_PASSWORD_LEN + 1024);
+        let (res, delay) = auth.login_blocking("admin", &huge, "9.9.9.9");
+        assert_eq!(res.get("ok").and_then(|v| v.as_bool()), Some(false));
+        assert!(delay);
+        let chg = auth.change_password("admin", &huge);
+        assert_eq!(chg.get("ok").and_then(|v| v.as_bool()), Some(false));
     }
 }

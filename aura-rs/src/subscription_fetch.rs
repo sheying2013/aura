@@ -290,8 +290,8 @@ pub fn ipv6_is_global(a: Ipv6Addr) -> bool {
         return false;
     }
     let seg = a.segments();
-    if seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0 && seg[3] == 0 {
-        return false; // 64:ff9b::/96
+    if seg[0] == 0x0064 && seg[1] == 0xff9b && ((seg[2] == 0 && seg[3] == 0) || seg[2] == 1) {
+        return false; // 64:ff9b::/96 与 64:ff9b:1::/48 NAT64
     }
     if seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 {
         return false; // 100::/64
@@ -302,20 +302,33 @@ pub fn ipv6_is_global(a: Ipv6Addr) -> bool {
     if seg[0] == 0x2001 && seg[1] == 0x0db8 {
         return false; // 文档段
     }
+    if seg[0] == 0x2002 {
+        // 6to4（2002::/16）内嵌 IPv4：只允许内嵌公网 IPv4
+        let embedded = Ipv4Addr::new(
+            (seg[1] >> 8) as u8,
+            (seg[1] & 0xff) as u8,
+            (seg[2] >> 8) as u8,
+            (seg[2] & 0xff) as u8,
+        );
+        return ipv4_is_global(embedded);
+    }
     if seg[0] & 0xfe00 == 0xfc00 {
         return false; // fc00::/7 ULA
     }
     if seg[0] & 0xffc0 == 0xfe80 {
         return false; // fe80::/10 链路本地
     }
+    if seg[0] & 0xffc0 == 0xfec0 {
+        return false; // fec0::/10 已废弃站点本地
+    }
     true
 }
 
-/// 地址是否可用于对外拉取（IPv4-mapped 按内嵌 IPv4 判定）。
+/// 地址是否可用于对外拉取（IPv4-mapped 与 IPv4-compatible 均按内嵌 IPv4 判定）。
 pub fn ip_is_public(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => ipv4_is_global(v4),
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+        IpAddr::V6(v6) => match v6.to_ipv4() {
             Some(v4) => ipv4_is_global(v4),
             None => ipv6_is_global(v6),
         },
@@ -1890,5 +1903,22 @@ mod tests {
         assert_eq!(bad.status, Some(500));
         assert_eq!(bad.content, None);
         assert_eq!(bad.error.as_deref(), Some("HTTP 500"));
+    }
+
+    #[test]
+    fn ipv6_special_and_embedded_private_addresses_are_blocked() {
+        for blocked in [
+            "::127.0.0.1",
+            "::169.254.169.254",
+            "64:ff9b::127.0.0.1",
+            "64:ff9b:1::1",
+            "fec0::1",
+            "2002:7f00:0001::1",
+            "2002:0a00:0001::1",
+        ] {
+            let ip: IpAddr = blocked.parse().unwrap();
+            assert!(!ip_is_public(ip), "expected {blocked} to be rejected");
+        }
+        assert!(ip_is_public("2002:0808:0808::1".parse().unwrap()));
     }
 }

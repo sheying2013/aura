@@ -19,6 +19,11 @@ class _UnsafeURL(ValueError):
     pass
 
 
+_NAT64_WELL_KNOWN = ipaddress.IPv6Network("64:ff9b::/96")
+_NAT64_LOCAL = ipaddress.IPv6Network("64:ff9b:1::/48")
+_IPV6_SITE_LOCAL = ipaddress.IPv6Network("fec0::/10")
+
+
 def _public_ip(value: str):
     # Scoped IPv6 addresses must not select an interface on the fetching host.
     if "%" in value:
@@ -26,9 +31,15 @@ def _public_ip(value: str):
     address = ipaddress.ip_address(value)
     if not address.is_global or address.is_multicast:
         raise _UnsafeURL()
-    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
-        if not address.ipv4_mapped.is_global or address.ipv4_mapped.is_multicast:
+    if isinstance(address, ipaddress.IPv6Address):
+        if address in _NAT64_WELL_KNOWN or address in _NAT64_LOCAL or address in _IPV6_SITE_LOCAL:
             raise _UnsafeURL()
+        if address.ipv4_mapped:
+            if not address.ipv4_mapped.is_global or address.ipv4_mapped.is_multicast:
+                raise _UnsafeURL()
+        if address.sixtofour:
+            if not address.sixtofour.is_global or address.sixtofour.is_multicast:
+                raise _UnsafeURL()
     return address
 
 

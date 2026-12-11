@@ -560,7 +560,11 @@ pub fn parse_sticky_timeout(raw: Option<&str>) -> f64 {
         if unit.is_ascii_digit() {
             return None;
         }
-        let value: f64 = text[..text.len() - 1].trim().parse().ok()?;
+        let num_part = text.get(..text.len() - unit.len_utf8())?.trim();
+        let value: f64 = num_part.parse().ok()?;
+        if !value.is_finite() || value < 0.0 {
+            return None;
+        }
         match unit {
             's' => Some(value),
             'm' => Some(value * 60.0),
@@ -1735,6 +1739,15 @@ impl ProbeEngine {
         self
     }
 
+    /// 外部主动切换中转出口（如 SOCKS5/HTTP 切 IP 链接触发）后刷新粘滞切换时间戳，
+    /// 避免粘滞窗口内下一轮后台探活把用户刚切好的新节点覆盖回旧节点。
+    pub fn note_manual_switch(&self, relay_id: &str) {
+        self.switch_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(relay_id.to_string(), epoch_now());
+    }
+
     pub fn with_op(mut self, op: Arc<dyn OpState>) -> Self {
         self.op = op;
         self
@@ -2030,6 +2043,9 @@ impl ProbeEngine {
                 });
             }
         }
+        // 供 relay 出口同步使用的结果视图：宽限期内保留 online 的节点本轮实测失败，
+        // 不能带着旧的低延迟被选成中转出口。
+        let mut grace_failed_indices: HashSet<usize> = HashSet::new();
         // 一轮探活结果一次批量落库（单事务）；批量失败才退回逐条写，保持原有容错语义。
         if !pending.is_empty() {
             let rows: Vec<ProbeUpdateRow> = pending.iter().map(|p| p.row.clone()).collect();
@@ -2060,6 +2076,7 @@ impl ProbeEngine {
                                 "连续失败 {} 次，未达离线容差 {} 次，保持在线",
                                 fails, offline_grace
                             ));
+                            grace_failed_indices.insert(p.out_idx);
                         }
                         if p.row.status == "online" {
                             let mut tracker = self.tracker.lock().unwrap();
@@ -2100,7 +2117,19 @@ impl ProbeEngine {
                 tracing::warn!(error = %e, "探活结果应用配置失败");
             }
         }
-        let _ = self.sync_relay_exits_after_probe(&out).await;
+        let mut sync_out = out.clone();
+        for idx in grace_failed_indices {
+            if let Some(item) = sync_out.get_mut(idx) {
+                item["status"] = json!("offline");
+                item["ping"] = json!(0);
+            }
+        }
+        // 后台分批探活时有节点被有意留给下一批，relay 同步直接复用 DB 缓存延迟，
+        // 不再用 Manual 模式把跳过的节点全部重探一遍（否则分批减负彻底失效）。
+        let allow_missing_probe = !requested.counts_failures() || skipped.is_empty();
+        let _ = self
+            .sync_relay_exits_after_probe_inner(&sync_out, allow_missing_probe)
+            .await;
         for node in to_enrich {
             self.enricher.lazy_enrich(node);
         }
@@ -2267,8 +2296,18 @@ fn group_matches(rd: &crate::types::RelayDomain, node: &Node) -> bool {
 impl ProbeEngine {
     /// 探活后按粘滞超时刷新 relay 出口（对齐 _sync_relay_exits_after_probe）。
     pub async fn sync_relay_exits_after_probe(&self, probe_results: &[Value]) -> RelaySyncReport {
+        self.sync_relay_exits_after_probe_inner(probe_results, true)
+            .await
+    }
+
+    async fn sync_relay_exits_after_probe_inner(
+        &self,
+        probe_results: &[Value],
+        allow_missing_probe: bool,
+    ) -> RelaySyncReport {
         let mut report = RelaySyncReport::default();
         let settings = self.db.get_setting("system").unwrap_or_else(|_| json!({}));
+        let random_enabled = crate::ipinfo::truthy(settings.get("randomRotateEnabled"));
         let sticky_enabled = crate::ipinfo::truthy(settings.get("stickyEnabled"));
         let sticky_sec =
             parse_sticky_timeout(settings.get("stickyTimeout").and_then(|v| v.as_str()));
@@ -2331,7 +2370,9 @@ impl ProbeEngine {
             };
             delay.insert(tag.to_string(), ping);
         }
-        // 本轮没探到、但确实被某个 relay 选中的节点，临时补探一次。
+        // 本轮没探到、但确实被某个 relay 选中的节点：
+        // - 后台分批轮转时直接复用 DB 中已知在线节点的 ping，不破坏分批限流；
+        // - 其余场景（手动/显式调用）临时补探一次。
         let missing: Vec<String> = node_by_tag
             .iter()
             .filter(|(tag, node)| {
@@ -2339,7 +2380,18 @@ impl ProbeEngine {
             })
             .map(|(tag, _)| tag.clone())
             .collect();
-        if !missing.is_empty() {
+        if !missing.is_empty() && !allow_missing_probe {
+            for tag in missing {
+                if let Some(node) = node_by_tag.get(&tag) {
+                    let cached_ping = if node.base.status.as_deref() == Some("online") {
+                        node.base.ping.filter(|p| *p > 0)
+                    } else {
+                        None
+                    };
+                    delay.insert(tag, cached_ping);
+                }
+            }
+        } else if !missing.is_empty() {
             let generation = self.op.generation();
             let sem = Arc::new(Semaphore::new(PROBE_CONCURRENCY));
             let mut set = tokio::task::JoinSet::new();
@@ -2433,9 +2485,14 @@ impl ProbeEngine {
             let rd = &relays[plan.idx];
             let rd_tag = plan.rd_tag.clone();
             let current = currents[slot_idx].clone();
-            if sticky_enabled {
-                if let Some(cur) = current.as_deref() {
-                    let in_targets = plan.raw_targets.iter().any(|t| t == cur);
+            if let Some(cur) = current.as_deref() {
+                let in_targets = plan.raw_targets.iter().any(|t| t == cur);
+                let cur_alive = matches!(delay.get(cur), Some(Some(_)));
+                // 随机轮询开启且当前出口存活时，不覆盖随机选中的出口；若当前出口已挂则允许故障转移。
+                if random_enabled && in_targets && cur_alive {
+                    continue;
+                }
+                if sticky_enabled {
                     let last = self
                         .switch_at
                         .lock()
@@ -2443,8 +2500,8 @@ impl ProbeEngine {
                         .get(&rd.id)
                         .copied()
                         .unwrap_or(0.0);
-                    if in_targets && epoch_now() - last < sticky_sec {
-                        // 粘滞期内不折腾：保持当前出口。
+                    if in_targets && cur_alive && epoch_now() - last < sticky_sec {
+                        // 粘滞期内且当前出口可达才保持；当前出口失效必须立即切换，防止黑洞。
                         continue;
                     }
                 }
@@ -2621,13 +2678,16 @@ impl ProbeEngine {
             .await;
         let alive: HashMap<String, bool> = all_tags.into_iter().zip(alive).collect();
         for (rd_tag, cands) in relay_cands {
-            let mut target = chosen_tag.clone();
-            for tag in &cands {
-                if alive.get(tag).copied().unwrap_or(false) {
-                    target = tag.clone();
-                    break;
-                }
-            }
+            // 只在属于该 relay 自身分组的候选中选活节点；若本组无活节点则保持现状，
+            // 不把组外全局节点硬塞进该 selector（sing-box 会拒绝不在 outbounds 列表中的节点）。
+            let Some(target) = cands
+                .iter()
+                .find(|tag| alive.get(*tag).copied().unwrap_or(false))
+                .cloned()
+            else {
+                tracing::info!(relay = %rd_tag, "随机轮询本分组无存活候选，维持当前出口");
+                continue;
+            };
             if let Err(e) = self
                 .clash
                 .select(base.clone(), secret.clone(), rd_tag.clone(), target.clone())
@@ -2636,11 +2696,12 @@ impl ProbeEngine {
                 tracing::warn!(relay = %rd_tag, error = %e, "随机轮询切换失败");
             }
         }
-        let mut settings = settings;
-        if let Some(obj) = settings.as_object_mut() {
+        // 重新从 DB 读取最新 settings 后仅更新 randomRotateCurrent，避免覆盖期间并发保存的其它设置。
+        let mut latest_settings = self.db.get_setting("system").unwrap_or_else(|_| json!({}));
+        if let Some(obj) = latest_settings.as_object_mut() {
             obj.insert("randomRotateCurrent".to_string(), json!(chosen_tag));
         }
-        if let Err(e) = self.db.set_setting("system", &settings) {
+        if let Err(e) = self.db.set_setting("system", &latest_settings) {
             tracing::warn!(error = %e, "写入 randomRotateCurrent 失败");
         }
         Some(chosen_tag)
@@ -2845,6 +2906,9 @@ pub async fn relay_rotate_loop(engine: Arc<ProbeEngine>, stop: Arc<tokio::sync::
             .get_setting("system")
             .unwrap_or_else(|_| json!({}));
         if !crate::ipinfo::truthy(settings.get("randomRotateEnabled")) {
+            continue;
+        }
+        if !engine.cfg().is_running() || engine.op().locked() {
             continue;
         }
         let _ = engine.rotate_random_relay().await;
@@ -4917,5 +4981,45 @@ mod probe_tests {
 
         let node_after = db.get_node("n2").expect("get node").expect("node exists");
         assert_eq!(node_after.base.status.as_deref(), Some("offline"));
+    }
+
+    #[test]
+    fn sticky_timeout_handles_multibyte_utf8_and_infinity() {
+        assert_eq!(parse_sticky_timeout(Some("5分")), DEFAULT_STICKY_SECONDS);
+        assert_eq!(parse_sticky_timeout(Some("infs")), DEFAULT_STICKY_SECONDS);
+        assert_eq!(parse_sticky_timeout(Some("-10s")), DEFAULT_STICKY_SECONDS);
+    }
+
+    #[tokio::test]
+    async fn sticky_window_fails_over_when_current_exit_is_dead() {
+        let db = mem_db();
+        add_node(&db, "n1", 10001, "online");
+        add_node(&db, "n2", 10002, "online");
+        db.upsert_relay_domains(&[relay("rc1", vec!["ALL"])])
+            .unwrap();
+        db.set_setting(
+            "system",
+            &json!({ "stickyEnabled": true, "stickyTimeout": "1h" }),
+        )
+        .unwrap();
+        let clash = FakeClash::with(vec![]);
+        *clash.current.lock().unwrap() = Some("out-trojan-10001".to_string());
+        let engine = engine_with(db.clone(), FakeCfg::new(true), clash.clone(), FakeOp::new());
+        engine
+            .switch_at
+            .lock()
+            .unwrap()
+            .insert("rc1".to_string(), epoch_now());
+        // n1 挂了（offline），n2 存活，即使还在 1h 粘滞期内也必须立即切换
+        let results = vec![
+            json!({ "id": "n1", "tag": "out-trojan-10001", "ping": 0, "status": "offline" }),
+            json!({ "id": "n2", "tag": "out-trojan-10002", "ping": 80, "status": "online" }),
+        ];
+        let report = engine.sync_relay_exits_after_probe(&results).await;
+        assert_eq!(report.switched, 1);
+        assert_eq!(
+            clash.selects(),
+            vec![("relay-auto-rc1".to_string(), "out-trojan-10002".to_string())]
+        );
     }
 }

@@ -536,8 +536,10 @@ pub fn read_ip(stream: &mut TcpStream, request: &[u8]) -> Result<String, String>
                 if buf.len() > MAX_RESPONSE {
                     break;
                 }
+                // 仅在已经读到响应体完整一行（含换行）时才提前结束，避免按 MIN_BODY 截断分片 IP。
                 if let Some(pos) = find_sub(&buf, b"\r\n\r\n") {
-                    if buf.len() - (pos + 4) >= MIN_BODY {
+                    let body = &buf[pos + 4..];
+                    if body.contains(&b'\n') && body.len() >= MIN_BODY {
                         break;
                     }
                 }

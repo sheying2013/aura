@@ -80,19 +80,18 @@ def _record_failure(key: str) -> None:
         now = time.time()
         _prune_failures(now)
         if key not in _failures and len(_failures) >= MAX_FAILURE_KEYS:
-            return
+            # 跟踪表满时逐出最久未失败的 key，避免攻击者刷满表锁死全站登录（对齐 aura-rs）。
+            oldest_key = min(_failures.items(), key=lambda item: item[1][-1] if item[1] else float("-inf"))[0]
+            _failures.pop(oldest_key, None)
         _failures[key] = (_failures.get(key, []) + [now])[-MAX_FAILURES_PER_KEY:]
 
 
 def is_rate_limited(key: str) -> bool:
-    """60 秒内 >=10 次失败或最近失败后 5 秒内限流。"""
+    """60 秒内 >=10 次失败或最近失败后 5 秒内限流（严格按本 key 判定）。"""
     with _auth_lock:
         now = time.time()
         _prune_failures(now)
         recent = _failures.get(key, [])
-        # 桶已满时拒绝新 key，不能通过轮换 key 清空已有失败记录。
-        if not recent and len(_failures) >= MAX_FAILURE_KEYS:
-            return True
         if len(recent) >= MAX_FAILURES_PER_KEY:
             return True
         return bool(recent and now - recent[-1] < FAIL_LOCKOUT_SECONDS)

@@ -315,26 +315,29 @@ def build_config() -> Dict[str, Any]:
         if sb_type is None:
             errors.append({"node": node["name"], "reason": f"协议 {node['protocol']} 不被 sing-box 1.7 支持，已跳过"})
             continue
-        tag_in = f"in-mixed-{node['port']}"
-        tag_out = outbound_tag(node["protocol"], node["port"])
+        node_port = _safe_int(node.get("port") or 0)
+        if not probe_only and not (1 <= node_port <= 65535):
+            errors.append({"node": node["name"], "reason": f"入站端口非法（{node.get('port')}），已跳过"})
+            continue
+        tag_in = f"in-mixed-{node_port}"
+        tag_out = outbound_tag(node["protocol"], node_port)
         entry_proto = node.get("entryProto") or "mixed"
-        if not probe_only:
-            used_inbound_ports.add(int(node["port"]))
+        inbound_item = None
         if not probe_only and entry_proto == "ss":
             # Shadowsocks 单协议入站：aes-256-gcm + 节点 ss 密码
             ss_pass = node.get("ssPass") or node.get("authPass") or "relaypass"
-            inbounds.append({
+            inbound_item = {
                 "type": "shadowsocks", "tag": tag_in, "listen": listen_ip,
-                "listen_port": node["port"],
+                "listen_port": node_port,
                 "method": "aes-256-gcm",
                 "password": ss_pass,
-            })
+            }
         elif not probe_only:
-            inbounds.append({
+            inbound_item = {
                 "type": "mixed", "tag": tag_in, "listen": listen_ip,
-                "listen_port": node["port"],
+                "listen_port": node_port,
                 "users": [{"username": node.get("authUser") or "user", "password": node.get("authPass") or "pass"}],
-            })
+            }
         cfg = node.get("rawConfig") or {}
         # 坏 server_port（脏字符串/缺失）：跳过该节点，不中断整份配置（P0 防瘫痪）
         srv_port = _safe_int(cfg.get("server_port") or cfg.get("port") or 0)
@@ -447,9 +450,12 @@ def build_config() -> Dict[str, Any]:
             else:
                 tls_dict["insecure"] = True
             out_item["tls"] = tls_dict
-            # hy2 obfs（clash 订阅常见 salamander）→ sing-box 对象形式
+            # hy2 obfs（clash 订阅常见 salamander；sing-box JSON 导入时可能已是 dict）→ sing-box 对象形式
             obfs = cfg.get("obfs")
-            if obfs:
+            if isinstance(obfs, dict):
+                if obfs.get("type"):
+                    out_item["obfs"] = dict(obfs)
+            elif obfs:
                 out_item["obfs"] = {"type": obfs,
                                     "password": cfg.get("obfsPassword") or cfg.get("obfs-password") or ""}
         elif sb_type == "tuic":
@@ -489,13 +495,18 @@ def build_config() -> Dict[str, Any]:
 
         outbounds.append(out_item)
         outbound_tag_set.add(tag_out)
-        if not probe_only:
+        if inbound_item is not None:
+            used_inbound_ports.add(node_port)
+            inbounds.append(inbound_item)
             route_rules.append({"inbound": [tag_in], "outbound": tag_out})
 
     # 多域名轮询入口
     for rd in relay_domains:
         rd_id = rd["id"]
         rd_port = _safe_int(rd["port"])
+        if not (1 <= rd_port <= 65535) or rd_port in used_inbound_ports:
+            errors.append({"node": f"中转域名 {rd.get('domain') or rd_id}", "reason": f"端口非法或冲突（{rd_port}），已跳过"})
+            continue
         rd_in_tag = f"in-relay-{rd_id}"
         rd_out_tag = f"relay-auto-{rd_id}"
         selected_groups = rd.get("groups") or ["ALL"]
@@ -601,25 +612,34 @@ def check_config(config: Dict[str, Any]) -> tuple:
 
 
 def _detect_port_conflict(ports: Set[int]) -> List[int]:
-    """端口冲突检测：独占 bind 探测。
-    仅当 sing-box 运行时跳过其管理端口（此时确实被占）；未运行时这些端口
-    实际空闲，若外部进程占用必须报冲突。clash API 端口（9095）也纳入检测。"""
+    """端口冲突检测：仅跳过当前正在运行中的 sing-box 实际监听端口，
+    不能跳过 DB 里刚新增的新端口（否则新增冲突端口会被静默放行并触发崩溃回滚）。"""
     managed = set()
     if is_running():
-        for n in db.list_nodes():
-            managed.add(_safe_int(n["port"]))
-        for rd in db.list_relay_domains():
-            managed.add(_safe_int(rd["port"]))
-        # sing-box 正运行时自己占着 clash API 端口，不算外部冲突
+        active_cfg = _last_good_config
+        if active_cfg is None and os.path.exists(CONFIG_PATH):
+            try:
+                with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+                    active_cfg = json.load(f)
+            except Exception:
+                active_cfg = None
+        if isinstance(active_cfg, dict):
+            for ib in active_cfg.get("inbounds") or []:
+                lp = _safe_int(ib.get("listen_port") or 0)
+                if lp > 0:
+                    managed.add(lp)
+            ctrl = ((active_cfg.get("experimental") or {}).get("clash_api") or {}).get("external_controller") or ""
+            if ":" in str(ctrl):
+                cp = _safe_int(str(ctrl).rsplit(":", 1)[-1])
+                if cp > 0:
+                    managed.add(cp)
         managed.add(get_clash_port())
-        # 面板总入口端口（in-main）也由 sing-box 自己监听，不算外部冲突
-        managed.add(_safe_int((db.get_setting("system", {}) or {}).get("inboundPort") or 0))
     conflicted = []
     for p in ports | {get_clash_port()}:
         if p in managed:
             continue
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 0)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             s.bind(("0.0.0.0", p))
         except OSError:

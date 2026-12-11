@@ -107,7 +107,7 @@ def _parse_link(line: str) -> Optional[Dict[str, Any]]:
                 hp = hostport.rsplit(":", 1)
                 if len(hp) != 2:
                     return None
-                if ":" in cred and not cred.startswith("aes"):
+                if ":" in cred:
                     method, password = cred.split(":", 1)
                 else:
                     # base64 编码的 method:pass
@@ -185,17 +185,22 @@ def _parse_link(line: str) -> Optional[Dict[str, Any]]:
                 # P2-10：vless/trojan 无凭据（cred 为空）→ 跳过该行（垃圾 uuid 连不通只会迷惑用户）
                 if not cred or not hostport:
                     return None
-                hp = hostport.rsplit(":", 1)
-                if len(hp) != 2:
-                    return None
                 params = {}
-                if "?" in hp[1]:
-                    hp[1], qs = hp[1].split("?", 1)
+                authority = hostport
+                if "?" in authority:
+                    authority, qs = authority.split("?", 1)
                     for kv in qs.split("&"):
                         if "=" in kv:
                             k, v = kv.split("=", 1)
                             params[k] = unquote(v)
-                rc: Dict[str, Any] = {"server": hp[0], "server_port": int(hp[1]),
+                authority = authority.rstrip("/")
+                hp = authority.rsplit(":", 1)
+                if len(hp) != 2:
+                    return None
+                host = hp[0]
+                if host.startswith("[") and host.endswith("]"):
+                    host = host[1:-1]
+                rc: Dict[str, Any] = {"server": host, "server_port": int(hp[1]),
                                       "uuid": cred, "password": cred}
                 rc["tls"] = {"enabled": True}
                 if params.get("sni"):

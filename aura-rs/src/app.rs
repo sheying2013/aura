@@ -176,11 +176,13 @@ impl AppState {
 
     pub fn with_panel_path(mut self, path: impl Into<String>) -> Self {
         let raw = path.into();
-        let trimmed = raw.trim();
+        let trimmed = raw.trim().trim_end_matches('/');
         self.panel_path = if trimmed.is_empty() {
             DEFAULT_PANEL_PATH.to_string()
+        } else if trimmed.starts_with('/') {
+            trimmed.to_string()
         } else {
-            trimmed.trim_end_matches('/').to_string()
+            format!("/{trimmed}")
         };
         self
     }
@@ -409,8 +411,21 @@ async fn create_node(State(st): State<AppState>, Json(body): Json<Value>) -> Api
     let relays = st.db.list_relay_domains().unwrap_or_default();
     let used = used_ports(&st.db, &relays);
     let port = match node.port {
-        Some(p) => Some(p),
-        None => st.db.get_next_available_port(None).ok().flatten(),
+        Some(p) => {
+            if !(1..=65535).contains(&p) {
+                return Err(ApiError::unprocessable("端口必须在 1-65535 范围内"));
+            }
+            Some(p)
+        }
+        None => {
+            let allocated = st.db.get_next_available_port(None).ok().flatten();
+            if allocated.is_none() {
+                return Err(ApiError::conflict_detail(json!({
+                    "reason": "端口池已耗尽，无法自动分配端口",
+                })));
+            }
+            allocated
+        }
     };
     if let Some(p) = port {
         if used.contains(&p) {
@@ -498,6 +513,12 @@ async fn patch_node(
     Path(node_id): Path<String>,
     Json(body): Json<Value>,
 ) -> ApiResult<Response> {
+    if let Some(p_val) = body.get("port").filter(|v| !v.is_null()) {
+        let p = json_to_int(p_val).ok_or_else(|| ApiError::unprocessable("端口必须是整数"))?;
+        if !(1..=65535).contains(&p) {
+            return Err(ApiError::unprocessable("端口必须在 1-65535 范围内"));
+        }
+    }
     let node = st.db.update_node_json(&node_id, &body).map_err(db_err)?;
     match node {
         Some(n) => Ok(Json(n).into_response()),
@@ -511,6 +532,11 @@ async fn update_node_port(
     Json(body): Json<Value>,
 ) -> ApiResult<Response> {
     let req: crate::types::PortUpdateRequest = parse_body(body)?;
+    if let Some(p) = req.port {
+        if !(1..=65535).contains(&p) {
+            return Err(ApiError::unprocessable("端口必须在 1-65535 范围内"));
+        }
+    }
     let node = st.db.update_node_port(&node_id, req.port).map_err(db_err)?;
     match node {
         Some(n) => Ok(Json(n).into_response()),
@@ -771,11 +797,56 @@ async fn get_config(State(st): State<AppState>) -> ApiResult<Response> {
     .into_response())
 }
 
+fn validate_custom_singbox_config(cfg: &Value) -> ApiResult<()> {
+    let Some(obj) = cfg.as_object() else {
+        return Err(ApiError::unprocessable("config 必须是 JSON 对象"));
+    };
+    if let Some(log) = obj.get("log").and_then(|v| v.as_object()) {
+        if let Some(out) = log.get("output").and_then(|v| v.as_str()) {
+            if !out.trim().is_empty() {
+                return Err(ApiError::unprocessable(
+                    "自定义配置禁止指定 log.output 文件路径",
+                ));
+            }
+        }
+    }
+    if let Some(exp) = obj.get("experimental").and_then(|v| v.as_object()) {
+        if let Some(cf) = exp.get("cache_file").and_then(|v| v.as_object()) {
+            if let Some(p) = cf.get("path").and_then(|v| v.as_str()) {
+                if !p.trim().is_empty() {
+                    return Err(ApiError::unprocessable(
+                        "自定义配置禁止指定 cache_file.path",
+                    ));
+                }
+            }
+        }
+        if let Some(clash) = exp.get("clash_api").and_then(|v| v.as_object()) {
+            if let Some(ctrl) = clash.get("external_controller").and_then(|v| v.as_str()) {
+                let trimmed = ctrl.trim();
+                let host = trimmed
+                    .rsplit_once(':')
+                    .map(|(h, _)| h)
+                    .unwrap_or(trimmed)
+                    .trim_matches(['[', ']']);
+                if !matches!(host, "127.0.0.1" | "::1" | "localhost") {
+                    return Err(ApiError::unprocessable(
+                        "clash_api.external_controller 仅允许监听回环地址",
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn apply_config(
     State(st): State<AppState>,
     body: Option<Json<Value>>,
 ) -> ApiResult<Response> {
     let cfg = body.and_then(|Json(v)| v.get("config").cloned());
+    if let Some(ref custom) = cfg {
+        validate_custom_singbox_config(custom)?;
+    }
     let res = st.cfg.apply(cfg).await.map_err(ApiError::internal)?;
     Ok(Json(res).into_response())
 }
@@ -852,10 +923,22 @@ async fn patch_sub(
     if patch.is_empty() {
         return Err(ApiError::bad_request("无可更新字段"));
     }
-    let updated = st
-        .db
-        .update_sub(&sub_id, &Value::Object(patch))
-        .map_err(db_err)?;
+    if let Some(url_val) = patch.get("url") {
+        let Some(u) = url_val.as_str().map(str::trim) else {
+            return Err(ApiError::unprocessable("订阅链接必须是字符串"));
+        };
+        if u.is_empty() {
+            return Err(ApiError::unprocessable("订阅链接不能为空"));
+        }
+        patch.insert("url".to_string(), Value::String(u.to_string()));
+    }
+    let updated = match st.db.update_sub(&sub_id, &Value::Object(patch)) {
+        Ok(v) => v,
+        Err(e) if is_unique_violation(&e) => {
+            return Err(ApiError::conflict("订阅 URL 已存在"));
+        }
+        Err(e) => return Err(db_err(e)),
+    };
     match updated {
         Some(sub) => Ok(Json(sub).into_response()),
         None => Err(ApiError::not_found("订阅不存在")),
@@ -1079,6 +1162,8 @@ async fn relay_current_exits(st: &AppState) -> Value {
 
 const ALLOWED_SETTING_KEYS: &[&str] = &[
     "inboundPort",
+    "mainAuthUser",
+    "mainAuthPass",
     "clashPort",
     "probeInterval",
     "offlineGraceFails",
@@ -1151,7 +1236,13 @@ async fn put_settings(State(st): State<AppState>, Json(raw): Json<Value>) -> Api
             );
         }
     }
-    for key in ["logLevel", "listenIp", "stickyTimeout"] {
+    for key in [
+        "logLevel",
+        "listenIp",
+        "stickyTimeout",
+        "mainAuthUser",
+        "mainAuthPass",
+    ] {
         if let Some(v) = obj.get(key) {
             if !v.is_null() && !v.is_string() {
                 return Err(ApiError::unprocessable(format!("{} 必须是字符串", key)));
@@ -1244,18 +1335,38 @@ async fn put_settings(State(st): State<AppState>, Json(raw): Json<Value>) -> Api
         set_field(&mut current, key, json!(n));
     }
     let nodes = st.db.list_nodes(None, None, None).unwrap_or_default();
-    let mut occupied: HashSet<i64> = HashSet::new();
+    let mut node_ports: HashSet<i64> = HashSet::new();
     for n in &nodes {
         if let Some(p) = n.base.port {
-            occupied.insert(p);
+            node_ports.insert(p);
         }
     }
-    for key in ["clashPort", "inboundPort"] {
-        if let Some(p) = current.get(key).and_then(|v| v.as_i64()) {
-            if p > 0 {
-                occupied.insert(p);
-            }
+    let clash_port_val = current
+        .get("clashPort")
+        .and_then(|v| v.as_i64())
+        .filter(|p| *p > 0);
+    let inbound_port_val = current
+        .get("inboundPort")
+        .and_then(|v| v.as_i64())
+        .filter(|p| *p > 0);
+    if let (Some(cp), Some(ip)) = (clash_port_val, inbound_port_val) {
+        if cp == ip {
+            return Err(ApiError::conflict("clashPort 与 inboundPort 端口冲突"));
         }
+    }
+    if let Some(cp) = clash_port_val {
+        if body.get("clashPort").is_some() && node_ports.contains(&cp) {
+            return Err(ApiError::conflict("clashPort 与已有节点端口冲突"));
+        }
+    }
+    if let Some(ip) = inbound_port_val {
+        if body.get("inboundPort").is_some() && node_ports.contains(&ip) {
+            return Err(ApiError::conflict("inboundPort 与已有节点端口冲突"));
+        }
+    }
+    let mut occupied = node_ports;
+    for p in [clash_port_val, inbound_port_val].into_iter().flatten() {
+        occupied.insert(p);
     }
     if let Some(rd) = current.get("relayDomains").cloned() {
         if !rd.is_null() {
@@ -2334,5 +2445,73 @@ mod tests {
             json!("preserve-in-storage-but-hide")
         );
         assert_eq!(stored["clash_port"], json!(9096));
+    }
+
+    #[tokio::test]
+    async fn panel_path_root_and_custom_config_guards_and_main_auth_settings() {
+        let (router, db, _cfg) = build();
+        // with_panel_path("/") 不应 panic，回落默认路径
+        let _root_router = build_router(
+            AppState::new(
+                db.clone(),
+                Arc::new(Auth::new(Arc::new(crate::wire::AppAuthStore::new(
+                    db.clone(),
+                    "admin",
+                )))),
+                Arc::new(Stats::new(Arc::new(FakeStatsStore))),
+                Arc::new(FakeConfig::default()) as Arc<dyn ConfigService>,
+                Arc::new(crate::wire::NoopProber) as Arc<dyn Prober>,
+                Arc::new(FakeFetcher) as Arc<dyn SubscriptionFetcher>,
+            )
+            .with_panel_path("/"),
+        );
+
+        // mainAuthUser/mainAuthPass 可通过 PUT /api/settings 保存
+        let (st, body) = call(
+            router.clone(),
+            "PUT",
+            "/api/settings",
+            Some(json!({ "mainAuthUser": "ops", "mainAuthPass": "s3cr3t" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+
+        // 自定义 config 指定 log.output 必须被拒绝
+        let (st, _body) = call(
+            router.clone(),
+            "POST",
+            "/api/config/apply",
+            Some(json!({ "config": { "log": { "output": "/tmp/evil.log" } } })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+
+        // PATCH 重复订阅 URL 返回 409
+        let (s1, sub1) = call(
+            router.clone(),
+            "POST",
+            "/api/subs",
+            Some(json!({ "name": "s1", "url": "https://a.example/sub" })),
+        )
+        .await;
+        assert_eq!(s1, StatusCode::CREATED);
+        let (s2, sub2) = call(
+            router.clone(),
+            "POST",
+            "/api/subs",
+            Some(json!({ "name": "s2", "url": "https://b.example/sub" })),
+        )
+        .await;
+        assert_eq!(s2, StatusCode::CREATED);
+        let _ = sub1;
+        let id2 = sub2["id"].as_str().unwrap();
+        let (st, _body) = call(
+            router,
+            "PATCH",
+            &format!("/api/subs/{id2}"),
+            Some(json!({ "url": "https://a.example/sub" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
     }
 }

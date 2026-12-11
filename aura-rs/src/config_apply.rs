@@ -251,11 +251,45 @@ impl std::fmt::Debug for HttpClashProbe {
 }
 
 impl ClashProbe for HttpClashProbe {
-    fn version_ok(&self, _base: &str, secret: &str) -> bool {
+    fn version_ok(&self, base: &str, secret: &str) -> bool {
+        // 优先使用调用方传入的 base 中的端口（例如回滚到旧 clashPort 时），缺失才回落设置端口。
+        let port = parse_port_from_base(base).unwrap_or_else(|| self.port());
         // 必须带上 clash secret：配置里写了 secret 时，裸请求只会拿到 401，
         // 那样会把已经正常起来的 sing-box 误判成「未就绪」。
-        singbox_proc::clash_api_ready(self.port(), singbox_proc::CLASH_PROBE_TIMEOUT, Some(secret))
+        singbox_proc::clash_api_ready(port, singbox_proc::CLASH_PROBE_TIMEOUT, Some(secret))
     }
+}
+
+fn parse_port_from_base(base: &str) -> Option<u16> {
+    let trimmed = base
+        .trim()
+        .strip_prefix("http://")
+        .or_else(|| base.trim().strip_prefix("https://"))
+        .unwrap_or_else(|| base.trim());
+    let host_port = trimmed.split('/').next().unwrap_or("");
+    let (_, port_str) = host_port.rsplit_once(':')?;
+    port_str.parse::<u16>().ok().filter(|p| *p > 0)
+}
+
+fn extract_clash_target(config: &Value) -> (Option<String>, Option<String>) {
+    let clash = config.get("experimental").and_then(|v| v.get("clash_api"));
+    let base = clash
+        .and_then(|c| c.get("external_controller"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            if s.starts_with("http://") || s.starts_with("https://") {
+                s.to_string()
+            } else {
+                format!("http://{}", s)
+            }
+        });
+    let secret = clash
+        .and_then(|c| c.get("secret"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    (base, secret)
 }
 
 /// 生产环境设置源：转发到全局数据库单例。
@@ -343,9 +377,8 @@ where
                     Ok(0) => break,
                     Ok(n) => {
                         let mut guard = log.lock().unwrap_or_else(|e| e.into_inner());
-                        if guard.write_chunk(&buf[..n]).is_err() {
-                            break;
-                        }
+                        // 写盘/轮转出错时继续排空管道，避免关闭读端导致 sing-box 写日志触发 SIGPIPE。
+                        let _ = guard.write_chunk(&buf[..n]);
                     }
                     Err(_) => break,
                 }
@@ -818,6 +851,7 @@ pub struct ConfigManager {
     op_lock: tokio::sync::Mutex<()>,
     current: StdMutex<Option<Value>>,
     last_good: StdMutex<Option<Value>>,
+    relay_gateway: StdMutex<Option<Arc<crate::relay_gateway::RelayGateway>>>,
 }
 
 impl std::fmt::Debug for ConfigManager {
@@ -848,7 +882,21 @@ impl ConfigManager {
             op_lock: tokio::sync::Mutex::new(()),
             current: StdMutex::new(None),
             last_good: StdMutex::new(None),
+            relay_gateway: StdMutex::new(None),
         }
+    }
+
+    /// 注入中转入口透明前置网关（支持运行前组装后回填，解耦双向引用）。
+    pub fn set_relay_gateway(&self, gw: Arc<crate::relay_gateway::RelayGateway>) {
+        *self.relay_gateway.lock().unwrap_or_else(|e| e.into_inner()) = Some(gw);
+    }
+
+    /// 获取已挂载的中转入口透明前置网关。
+    pub fn relay_gateway(&self) -> Option<Arc<crate::relay_gateway::RelayGateway>> {
+        self.relay_gateway
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// 生产构造：真实进程控制 + 真实 HTTP 探活 + 全局数据库。
@@ -1073,12 +1121,17 @@ impl ConfigManager {
             .unwrap_or_else(|| json!({}));
         let clash_port = clash_port_from(self.settings.as_ref());
         let clash_secret = self.get_clash_secret().unwrap_or_default();
+        let relay_backend_ports = self
+            .relay_gateway()
+            .map(|gw| gw.plan_backend_ports(&nodes, &relay_domains, &settings_value, clash_port))
+            .unwrap_or_default();
         let input = crate::config_manager::BuildInput {
             nodes,
             relay_domains,
             settings: settings_value,
             clash_port,
             clash_secret,
+            relay_backend_ports,
         };
         let result = crate::config_manager::build_config(&input);
         if result.config.is_null() {
@@ -1092,11 +1145,22 @@ impl ConfigManager {
 
     /// 等 clash API 就绪（预算 clash_tries * clash_interval）。
     pub async fn wait_clash_ready(&self) -> bool {
-        let base = self.clash_base();
-        let secret = self.get_clash_secret().unwrap_or_default();
+        self.wait_clash_ready_for(None).await
+    }
+
+    async fn wait_clash_ready_for(&self, config: Option<&Value>) -> bool {
+        let (cfg_base, cfg_secret) = config.map(extract_clash_target).unwrap_or((None, None));
+        let base = cfg_base.unwrap_or_else(|| self.clash_base());
+        let secret = cfg_secret.unwrap_or_else(|| self.get_clash_secret().unwrap_or_default());
         let tries = self.timings.clash_tries.max(1);
         for attempt in 0..tries {
-            if self.probe.version_ok(&base, &secret) {
+            let probe = Arc::clone(&self.probe);
+            let b = base.clone();
+            let s = secret.clone();
+            let ok = tokio::task::spawn_blocking(move || probe.version_ok(&b, &s))
+                .await
+                .unwrap_or(false);
+            if ok {
                 return true;
             }
             if attempt + 1 < tries && !self.timings.clash_interval.is_zero() {
@@ -1132,7 +1196,7 @@ impl ConfigManager {
                 self.timings.start_observe.as_millis()
             ));
         }
-        if !self.wait_clash_ready().await {
+        if !self.wait_clash_ready_for(Some(config)).await {
             let ctl = Arc::clone(&self.ctl);
             let _ = call_blocking("停止 sing-box", PROC_CALL_TIMEOUT, move || ctl.stop()).await;
             return Err(anyhow!(
@@ -1140,8 +1204,33 @@ impl ConfigManager {
                 self.timings.clash_budget().as_millis()
             ));
         }
+        if let Err(err) = self.sync_relay_gateway(config).await {
+            let ctl = Arc::clone(&self.ctl);
+            let _ = call_blocking("停止 sing-box", PROC_CALL_TIMEOUT, move || ctl.stop()).await;
+            return Err(err);
+        }
         self.remember_last_good(config);
         Ok(())
+    }
+
+    async fn sync_relay_gateway(&self, config: &Value) -> Result<()> {
+        let Some(gw) = self.relay_gateway() else {
+            return Ok(());
+        };
+        let relay_domains = self.settings.list_relay_domains().unwrap_or_default();
+        let settings_value = self
+            .settings
+            .get_setting(SETTING_SYSTEM)
+            .unwrap_or_else(|| json!({}));
+        gw.sync_with_config(config, &relay_domains, &settings_value)
+            .await
+            .map_err(|e| anyhow!(e))
+    }
+
+    async fn stop_relay_gateway(&self) {
+        if let Some(gw) = self.relay_gateway() {
+            gw.stop_all().await;
+        }
     }
 
     /// 停进程。调用方需自行持有 op_lock。
@@ -1173,6 +1262,7 @@ impl ConfigManager {
     pub async fn stop(&self) -> Result<()> {
         let _guard = self.op_lock.lock().await;
         self.begin_operation();
+        self.stop_relay_gateway().await;
         self.stop_locked().await
     }
 
@@ -1212,8 +1302,9 @@ impl ConfigManager {
         let generation = self.begin_operation();
         let running = self.ctl.is_running();
         if !reconcile && self.config_unchanged(&config) {
-            // 配置没变化：进程在跑就别动它（重启一次就是几十秒的全节点抖动）。
+            // 配置没变化：进程在跑就别动它（重启一次就是几十秒的全节点抖动），仅确保前置网关同步在线。
             if running {
+                self.sync_relay_gateway(&config).await?;
                 return Ok(ApplyReport::skipped(generation));
             }
             // 进程没跑：配置一致也要把它拉起来，这里的语义是「确保在跑」。
@@ -1238,8 +1329,22 @@ impl ConfigManager {
                 return Err(anyhow!("配置校验失败: {}", message));
             }
             let skip: BTreeSet<i64> = if running {
-                let mut set: BTreeSet<i64> = inbound_ports(&config).into_iter().collect();
-                set.insert(self.clash_port());
+                let active_cfg = self
+                    .current_config()
+                    .or_else(|| self.load_config_from_disk());
+                let mut set: BTreeSet<i64> = active_cfg
+                    .as_ref()
+                    .map(inbound_ports)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .collect();
+                let active_clash = active_cfg
+                    .as_ref()
+                    .and_then(|c| extract_clash_target(c).0)
+                    .and_then(|b| parse_port_from_base(&b))
+                    .map(i64::from)
+                    .unwrap_or_else(|| self.clash_port());
+                set.insert(active_clash);
                 set
             } else {
                 BTreeSet::new()
@@ -1309,6 +1414,7 @@ impl ConfigManager {
 
     async fn rollback_locked(&self, previous: Option<Value>) -> Result<bool> {
         let Some(prev) = previous.or_else(|| self.last_good_config()) else {
+            self.stop_relay_gateway().await;
             self.stop_locked().await?;
             // 没有可回滚的配置：刚写坏的 config.json 还留在主位置，而 scheduler 的
             // guard 每轮都会 start_from_disk() 读它 → 又拉起坏配置 → 失败 → 再来一轮，

@@ -268,18 +268,21 @@ async def _broadcast() -> None:
         await asyncio.sleep(1)
         if not _clients:
             continue
-        snapshot = get_stats()
-        payload = json.dumps({
-            "type": "traffic",
-            "time": time.time(),
-            "up": snapshot["global"]["upRate"],
-            "down": snapshot["global"]["downRate"],
-            "upRate": snapshot["global"]["upRate"],
-            "downRate": snapshot["global"]["downRate"],
-            "activeConnections": snapshot["activeConnections"],
-            "nodes": snapshot["nodes"],
-            "relayDomains": snapshot["relayDomains"],
-        }, ensure_ascii=False)
+        try:
+            snapshot = get_stats()
+            payload = json.dumps({
+                "type": "traffic",
+                "time": time.time(),
+                "up": snapshot["global"]["upRate"],
+                "down": snapshot["global"]["downRate"],
+                "upRate": snapshot["global"]["upRate"],
+                "downRate": snapshot["global"]["downRate"],
+                "activeConnections": snapshot["activeConnections"],
+                "nodes": snapshot["nodes"],
+                "relayDomains": snapshot["relayDomains"],
+            }, ensure_ascii=False)
+        except Exception:
+            continue
         for q in list(_clients):
             try:
                 q.put_nowait(payload)
@@ -289,7 +292,8 @@ async def _broadcast() -> None:
                 cnt = _full_count.get(id(q), 0) + 1
                 _full_count[id(q)] = cnt
                 if cnt >= 60:
-                    _clients.remove(q)
+                    if q in _clients:
+                        _clients.remove(q)
                     _full_count.pop(id(q), None)
 
 

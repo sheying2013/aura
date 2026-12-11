@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1
 # Aura · SingBox 中转节点管理面板（Rust 版）
 # 单二进制 + sing-box 内核；构建：docker build -t aura-panel .
 # 多架构：docker buildx build --platform linux/amd64,linux/arm64 .
@@ -70,8 +71,10 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/* \
  && sing-box version
 
-# 服务端单二进制：按目标平台取对应交叉编译产物
-COPY --from=builder /src/aura-${TARGETARCH:-amd64} /app/backend/aura
+# 服务端单二进制：按目标平台取对应交叉编译产物（兼容无 buildx 时原生 ARM64 docker build）
+RUN --mount=type=bind,from=builder,source=/src,target=/tmp/aura-bin \
+    AARCH="${TARGETARCH:-$(dpkg --print-architecture)}" \
+ && install -m 0755 "/tmp/aura-bin/aura-${AARCH}" /app/backend/aura
 # 前端（编辑源在仓库根，副本进 static 供后端托管）
 COPY index.html /app/backend/static/
 COPY static/js/ /app/backend/static/js/

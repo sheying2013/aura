@@ -2230,7 +2230,7 @@
             <div id="batch-group-error" style="color: var(--danger); font-size: 11px; margin-bottom: 14px; min-height: 16px;"></div>
             <div class="modal-actions">
                 <button class="btn" onclick="closeModal('batch-group-modal')">取消</button>
-                <button class="btn btn-primary" onclick="handleBatchGroup()">应用分组</button>
+                <button class="btn btn-primary" onclick="withBusyButton(this, () => handleBatchGroup())">应用分组</button>
             </div>
         </div>
     </div>
@@ -2467,6 +2467,6 @@
         </div>
     </div>
 
-    <script src="js/main.js?v=20261024b"></script>
+    <script src="js/main.js?v=20261211b"></script>
 </body>
 </html>

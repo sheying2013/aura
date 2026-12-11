@@ -4,7 +4,7 @@
 //! 与 backend/config_manager.py:66-143 逐行对齐。build_config / apply / 进程管理等
 //! 依赖 db.rs 与 netguard.rs 的部分待那两个模块交付后补齐。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{json, Map, Value};
 
@@ -306,6 +306,9 @@ pub struct BuildInput {
     pub settings: Value,
     pub clash_port: i64,
     pub clash_secret: String,
+    /// 可选：前置网关为每个 `relay_domains` 分配的本机回环后端端口（`rd_id -> 127.0.0.1:port`）。
+    /// 非空命中时，`in-relay-<id>` 改监听 `127.0.0.1:<backend_port>`，对外端口由 `RelayGateway` 接管。
+    pub relay_backend_ports: BTreeMap<String, i64>,
 }
 
 impl Default for BuildInput {
@@ -316,6 +319,7 @@ impl Default for BuildInput {
             settings: json!({}),
             clash_port: DEFAULT_CLASH_PORT,
             clash_secret: String::new(),
+            relay_backend_ports: BTreeMap::new(),
         }
     }
 }
@@ -466,7 +470,12 @@ pub fn build_config(input: &BuildInput) -> BuildResult {
     let settings = &input.settings;
     let listen_ip = opt_str(settings, "listenIp", DEFAULT_LISTEN_IP);
 
-    let inbound_ports = plan_inbound_ports(nodes, relay_domains, settings);
+    let mut inbound_ports = plan_inbound_ports(nodes, relay_domains, settings);
+    for &bp in input.relay_backend_ports.values() {
+        if (1..=65535).contains(&bp) {
+            inbound_ports.insert(bp);
+        }
+    }
     let self_domains = crate::netguard::self_domains_from_settings(settings, relay_domains);
 
     let mut inbounds: Vec<Value> = Vec::new();
@@ -502,33 +511,39 @@ pub fn build_config(input: &BuildInput) -> BuildResult {
             }
         };
         let port = crate::utils::safe_int(&node.get("port").cloned().unwrap_or(json!(0)), 0);
+        if !probe_only && !(1..=65535).contains(&port) {
+            errors.push(json!({
+                "node": opt_str(node, "name", ""),
+                "reason": format!("入站端口非法（{}），已跳过", port),
+            }));
+            continue;
+        }
         let tag_in = format!("in-mixed-{}", port);
         let tag_out = crate::config_manager::outbound_tag(&protocol, port);
         let entry_proto = first_str(node, &["entryProto"], "mixed");
-        if !probe_only {
-            used_inbound_ports.insert(port);
-        }
-        if !probe_only && entry_proto == "ss" {
+        let inbound_item = if !probe_only && entry_proto == "ss" {
             let ss_pass = first_str(node, &["ssPass", "authPass"], DEFAULT_SS_PASS);
-            inbounds.push(json!({
+            Some(json!({
                 "type": "shadowsocks",
                 "tag": tag_in,
                 "listen": listen_ip,
                 "listen_port": port,
                 "method": "aes-256-gcm",
                 "password": ss_pass,
-            }));
+            }))
         } else if !probe_only {
             let user = first_str(node, &["authUser"], DEFAULT_AUTH_USER);
             let pass = first_str(node, &["authPass"], DEFAULT_AUTH_PASS);
-            inbounds.push(json!({
+            Some(json!({
                 "type": "mixed",
                 "tag": tag_in,
                 "listen": listen_ip,
                 "listen_port": port,
                 "users": [{"username": user, "password": pass}],
-            }));
-        }
+            }))
+        } else {
+            None
+        };
         let cfg = node.get("rawConfig").cloned().unwrap_or(json!({}));
         // 坏 server_port（脏字符串/缺失）：跳过该节点，不中断整份配置（P0 防瘫痪）
         let srv_port = first_int(&cfg, &["server_port", "port"]);
@@ -724,7 +739,9 @@ pub fn build_config(input: &BuildInput) -> BuildResult {
 
         outbounds.push(Value::Object(out));
         outbound_tag_set.insert(tag_out.clone());
-        if !probe_only {
+        if let Some(in_item) = inbound_item {
+            used_inbound_ports.insert(port);
+            inbounds.push(in_item);
             route_rules.push(json!({"inbound": [tag_in], "outbound": tag_out}));
         }
     }
@@ -732,6 +749,13 @@ pub fn build_config(input: &BuildInput) -> BuildResult {
     for rd in relay_domains {
         let rd_id = opt_str(rd, "id", "");
         let rd_port = crate::utils::safe_int(&rd.get("port").cloned().unwrap_or(json!(0)), 0);
+        if !(1..=65535).contains(&rd_port) || used_inbound_ports.contains(&rd_port) {
+            errors.push(json!({
+                "node": format!("中转域名 {}", opt_str(rd, "domain", &rd_id)),
+                "reason": format!("端口非法或冲突（{}），已跳过", rd_port),
+            }));
+            continue;
+        }
         let rd_in_tag = format!("in-relay-{}", rd_id);
         let rd_out_tag = format!("relay-auto-{}", rd_id);
         let selected_groups: Vec<String> = match rd.get("groups") {
@@ -753,13 +777,20 @@ pub fn build_config(input: &BuildInput) -> BuildResult {
             })
             .collect();
         used_inbound_ports.insert(rd_port);
+        let (rd_listen, rd_listen_port) = match input.relay_backend_ports.get(&rd_id) {
+            Some(&bp) if (1..=65535).contains(&bp) && !used_inbound_ports.contains(&bp) => {
+                used_inbound_ports.insert(bp);
+                ("127.0.0.1", bp)
+            }
+            _ => (listen_ip.as_str(), rd_port),
+        };
         let rd_user = first_str(rd, &["authUser"], DEFAULT_RELAY_USER);
         let rd_pass = first_str(rd, &["authPass"], DEFAULT_SS_PASS);
         inbounds.push(json!({
             "type": "mixed",
             "tag": rd_in_tag,
-            "listen": listen_ip,
-            "listen_port": rd_port,
+            "listen": rd_listen,
+            "listen_port": rd_listen_port,
             "users": [{"username": rd_user, "password": rd_pass}],
         }));
         let rd_targets: Vec<String> = rd_nodes
@@ -911,6 +942,7 @@ mod build_tests {
             settings: json!({"listenIp": "0.0.0.0"}),
             clash_port: 9095,
             clash_secret: "sec".to_string(),
+            relay_backend_ports: BTreeMap::new(),
         }
     }
 
@@ -1232,5 +1264,25 @@ mod build_tests {
             "errors={:?}",
             r.errors
         );
+        assert!(
+            find_tag(&r.config["inbounds"], &format!("in-mixed-{}", port + 1)).is_none(),
+            "回环自引用被跳过时绝不能留下孤儿 inbound"
+        );
+    }
+
+    #[test]
+    fn bad_server_port_does_not_leave_orphan_inbound() {
+        let bad = node(
+            "n-bad",
+            52100,
+            "socks5",
+            json!({"server": "1.2.3.4", "server_port": 0}),
+        );
+        let good = socks5_node(52101);
+        let r = build_config(&input(vec![bad, good]));
+        assert!(find_tag(&r.config["inbounds"], "in-mixed-52100").is_none());
+        assert!(find_tag(&r.config["outbounds"], "out-socks5-52100").is_none());
+        assert!(find_tag(&r.config["inbounds"], "in-mixed-52101").is_some());
+        assert_eq!(r.errors.len(), 1);
     }
 }

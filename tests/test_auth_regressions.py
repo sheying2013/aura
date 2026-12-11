@@ -219,14 +219,19 @@ def test_failure_bucket_capacity_preserves_limits_and_reclaims_expired(isolated_
     now = 1_000.0
     monkeypatch.setattr(auth.time, "time", lambda: now)
     monkeypatch.setattr(auth, "MAX_FAILURE_KEYS", 3)
-    for key in ("victim", "other-1", "other-2"):
+    for offset, key in enumerate(("oldest", "victim", "other-2")):
+        now = 1_000.0 + offset
         auth._record_failure(key)
     assert auth.is_rate_limited("victim")
-    assert auth.is_rate_limited("new-ip")
+    # 桶满时不得锁死未失败过的合法新 IP（防全站登录 DoS，与 aura-rs 对齐）
+    assert not auth.is_rate_limited("new-ip")
+    now = 1_003.0
     auth._record_failure("new-ip")
     assert len(auth._failures) == 3
+    assert "oldest" not in auth._failures
     assert "victim" in auth._failures
-    assert "new-ip" not in auth._failures
+    assert "new-ip" in auth._failures
+    assert auth.is_rate_limited("new-ip")
     for _ in range(20):
         auth._record_failure("victim")
     assert len(auth._failures["victim"]) == auth.MAX_FAILURES_PER_KEY

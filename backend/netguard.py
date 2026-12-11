@@ -181,7 +181,9 @@ def classify(server: str, server_port: int, inbound_ports: Iterable[int] = (),
     if not server or not (1 <= port <= 65535):
         return ("", "")
     if server == LOOPBACK or server == "::1":
-        return ("", "")  # 已经是回环，无需处理
+        if port in {int(p) for p in inbound_ports if p}:
+            return (LOOP, f"{server}:{port} 命中本面板入站端口，回环自引用")
+        return ("", "")  # 非入站端口的回环服务，无需改写
     resolved = resolve(server)
     if not resolved:
         return ("", "")

@@ -403,6 +403,7 @@ def create_node_batch(nodes: List[Dict[str, Any]], update_existing_sub: bool = F
         # 保留端口段（settings.system.reservedPorts）也计入占用——与 get_next_available_port 主路径一致，
         # 否则批内自动分配会占用用户预留的端口
         _rp_row = c.execute("SELECT value FROM settings WHERE key='system'").fetchone()
+        _clash_p = 9095
         if _rp_row:
             try:
                 _s = json.loads(_rp_row[0] or "{}")
@@ -410,9 +411,17 @@ def create_node_batch(nodes: List[Dict[str, Any]], update_existing_sub: bool = F
                     parsed = _parse_port(p)
                     if parsed is not None:
                         db_used.add(parsed)
+                _cp = _parse_port(_s.get("clashPort"))
+                if _cp:
+                    _clash_p = _cp
+                _ip = _parse_port(_s.get("inboundPort"))
+                if _ip:
+                    db_used.add(_ip)
             except Exception:
                 pass
+        db_used.add(_clash_p)
         batch_ports = set()
+        batch_sub_seen = set()
         for nd in nodes:
             # 每个节点必须带 id（前端 batch payload / 订阅导入都不传，由后端生成）
             if not nd.get("id"):
@@ -462,6 +471,13 @@ def create_node_batch(nodes: List[Dict[str, Any]], update_existing_sub: bool = F
                 if nd.get("subId") and f"{nd['subId']}|{srv}|{sp}" in deleted_fps:
                     skipped += 1
                     continue
+                if nd.get("subId"):
+                    sub_key = (nd["subId"], srv, sp)
+                    if sub_key in batch_sub_seen:
+                        duplicate += 1
+                        skipped += 1
+                        continue
+                    batch_sub_seen.add(sub_key)
                 existing_servers.add(key)
             # 端口冲突则顺位分配；非法显式端口直接跳过，防止写入 SQLite/生成非法配置
             requested_port = _parse_port(nd.get("port"), allow_auto=True)

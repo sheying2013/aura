@@ -282,12 +282,19 @@ impl ConfigAdapter {
             .db
             .get_setting_or("system", serde_json::json!({}))
             .unwrap_or_else(|_| serde_json::json!({}));
+        let clash_port = self.mgr.clash_port();
+        let relay_backend_ports = self
+            .mgr
+            .relay_gateway()
+            .map(|gw| gw.plan_backend_ports(&nodes, &relay_domains, &settings, clash_port))
+            .unwrap_or_default();
         crate::config_manager::BuildInput {
             nodes,
             relay_domains,
             settings,
-            clash_port: self.mgr.clash_port(),
+            clash_port,
             clash_secret: self.mgr.get_clash_secret().unwrap_or_default(),
+            relay_backend_ports,
         }
     }
 
@@ -470,6 +477,19 @@ pub fn used_ports(db: &Db, relay_domains: &[RelayDomain]) -> Vec<i64> {
             }
         }
     }
+    let clash_port = settings
+        .get("clashPort")
+        .and_then(|v| v.as_i64())
+        .filter(|p| (1..=65535).contains(p))
+        .unwrap_or(crate::config_manager::DEFAULT_CLASH_PORT);
+    ports.push(clash_port);
+    if let Some(ip) = settings
+        .get("inboundPort")
+        .and_then(|v| v.as_i64())
+        .filter(|p| (1..=65535).contains(p))
+    {
+        ports.push(ip);
+    }
     ports.sort_unstable();
     ports.dedup();
     ports
@@ -601,7 +621,12 @@ mod tests {
             },
         )
         .unwrap();
-        Db::set_setting(&db, "system", &json!({"reservedPorts": [2090, "8080"]})).unwrap();
+        Db::set_setting(
+            &db,
+            "system",
+            &json!({"reservedPorts": [2090, "8080"], "inboundPort": 2080}),
+        )
+        .unwrap();
         let relays = vec![RelayDomain {
             id: "r".into(),
             domain: "a.b".into(),
@@ -611,7 +636,7 @@ mod tests {
             groups: vec![],
         }];
         let ports = used_ports(&db, &relays);
-        assert_eq!(ports, vec![2090, 8080, 52001, 52002]);
+        assert_eq!(ports, vec![2080, 2090, 8080, 9095, 52001, 52002]);
     }
 
     #[test]

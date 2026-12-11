@@ -161,12 +161,25 @@ def list_nodes(q: Optional[str] = None, group: Optional[str] = None, subId: Opti
 @app.post("/api/nodes", response_model=models.Node, status_code=201, dependencies=[Depends(require_auth)])
 def create_node(body: models.NodeCreate):
     port = body.port
+    if port is not None and port != 0:
+        if not (1 <= int(port) <= 65535):
+            raise HTTPException(status_code=422, detail="端口必须在 1-65535 范围内")
     if not port:
         port = db.get_next_available_port(None)
-    # 冲突检查：nodes + relay_domains + reservedPorts 全查
+        if port is None:
+            raise HTTPException(status_code=409, detail={"reason": "端口池已耗尽，无法自动分配端口"})
+    # 冲突检查：nodes + relay_domains + reservedPorts + clashPort + inboundPort 全查
+    sys_cfg = db.get_setting("system", {}) or {}
     used_ports = set(n["port"] for n in db.list_nodes())
     used_ports |= set(rd["port"] for rd in db.list_relay_domains())
-    used_ports |= set(int(p) for p in (db.get_setting("system", {}).get("reservedPorts", []) or []))
+    for p in (sys_cfg.get("reservedPorts", []) or []):
+        parsed_p = db._parse_port(p, allow_auto=False)
+        if parsed_p:
+            used_ports.add(parsed_p)
+    used_ports.add(config_manager.get_clash_port())
+    inb_p = db._parse_port(sys_cfg.get("inboundPort"), allow_auto=False)
+    if inb_p:
+        used_ports.add(inb_p)
     if port in used_ports:
         raise HTTPException(status_code=409, detail={"port": port, "reason": "端口已被占用（节点/域名/保留段）"})
     node = {
@@ -427,6 +440,8 @@ async def get_exit_ip(node_id: str):
         pass
     db.update_node(node_id, patch)
     node = db.get_node(node_id)
+    if not node:
+        raise HTTPException(status_code=404, detail="节点不存在")
     return {"exitIp": ip, "ping": node.get("ping"), **{k: patch.get(k) for k in
             ("exitCountry", "exitFlag", "exitCity", "exitType", "exitScore") if k in patch}}
 
@@ -445,9 +460,29 @@ def get_config():
     }
 
 
+def _validate_custom_singbox_config(cfg: Any) -> None:
+    if not isinstance(cfg, dict):
+        raise HTTPException(status_code=422, detail="config 必须是 JSON 对象")
+    log_cfg = cfg.get("log")
+    if isinstance(log_cfg, dict) and str(log_cfg.get("output") or "").strip():
+        raise HTTPException(status_code=422, detail="自定义配置禁止指定 log.output 文件路径")
+    exp = cfg.get("experimental")
+    if isinstance(exp, dict):
+        cf = exp.get("cache_file")
+        if isinstance(cf, dict) and str(cf.get("path") or "").strip():
+            raise HTTPException(status_code=422, detail="自定义配置禁止指定 cache_file.path")
+        clash = exp.get("clash_api")
+        if isinstance(clash, dict) and str(clash.get("external_controller") or "").strip():
+            ctrl = str(clash["external_controller"]).strip()
+            host = ctrl.rsplit(":", 1)[0].strip("[]") if ":" in ctrl else ctrl.strip("[]")
+            if host not in ("127.0.0.1", "::1", "localhost"):
+                raise HTTPException(status_code=422, detail="clash_api.external_controller 仅允许监听回环地址")
+
+
 @app.post("/api/config/apply", response_model=models.ConfigApplyResponse, dependencies=[Depends(require_auth)])
 async def apply_config(body: Optional[dict] = None):
     if body and body.get("config"):
+        _validate_custom_singbox_config(body["config"])
         return await config_manager.apply_config(body["config"])
     return await config_manager.apply_config()
 
@@ -504,7 +539,14 @@ def patch_sub(sub_id: str, body: dict):
     allowed = {k: v for k, v in body.items() if k in ("name", "url", "group") and v is not None}
     if not allowed:
         raise HTTPException(status_code=400, detail="无可更新字段")
-    sub = db.update_sub(sub_id, allowed)
+    if "url" in allowed:
+        if not isinstance(allowed["url"], str) or not allowed["url"].strip():
+            raise HTTPException(status_code=422, detail="订阅链接不能为空")
+        allowed["url"] = allowed["url"].strip()
+    try:
+        sub = db.update_sub(sub_id, allowed)
+    except sqlite3.IntegrityError:
+        raise HTTPException(status_code=409, detail="订阅 URL 已存在")
     if not sub:
         raise HTTPException(status_code=404, detail="订阅不存在")
     return sub
@@ -632,13 +674,48 @@ def _normalize_export_domain(value: str) -> str:
     raise HTTPException(status_code=422, detail="请填写域名而非 IP 地址")
 
 
+_ALLOWED_SETTING_KEYS = frozenset({
+    "inboundPort",
+    "mainAuthUser",
+    "mainAuthPass",
+    "clashPort",
+    "probeInterval",
+    "offlineGraceFails",
+    "logLevel",
+    "listenIp",
+    "exportDomain",
+    "testUrl",
+    "reservedPorts",
+    "stickyEnabled",
+    "stickyTimeout",
+    "randomRotateEnabled",
+    "randomRotateInterval",
+    "randomRotateCurrent",
+    "autoRefresh",
+    "relayDomains",
+})
+
+
 @app.put("/api/settings", dependencies=[Depends(require_auth)])
 async def put_settings(body: dict):
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=422, detail="设置必须是对象")
     # 运行时附加键（GET 响应增强，非持久化配置）不得写回 DB（P2-6：前端全量 PUT
     # 会把 relayExits 等每次 GET 附加的运行时数据持久化，脏数据累积）
     body.pop("relayExits", None)
+    for k in body:
+        if k not in _ALLOWED_SETTING_KEYS:
+            raise HTTPException(status_code=422, detail=f"未知配置项: {k}")
     if "exportDomain" in body:
         body["exportDomain"] = _normalize_export_domain(body["exportDomain"])
+    for key in ("testUrl", "logLevel", "listenIp", "stickyTimeout", "randomRotateCurrent", "mainAuthUser", "mainAuthPass"):
+        if key in body and body[key] is not None and not isinstance(body[key], str):
+            raise HTTPException(status_code=422, detail=f"{key} 必须是字符串")
+    for key in ("stickyEnabled", "randomRotateEnabled", "autoRefresh"):
+        if key in body and body[key] is not None and not isinstance(body[key], bool):
+            raise HTTPException(status_code=422, detail=f"{key} 必须是布尔值")
+    if "reservedPorts" in body and body["reservedPorts"] is not None and not isinstance(body["reservedPorts"], list):
+        raise HTTPException(status_code=422, detail="reservedPorts 必须是列表")
     # testUrl 校验：sing-box clash API 对 http:// url 置空并回退 gstatic，探活测的不是
     # 配置的 URL → 强制 https://（否则所有节点探活失真，曾导致大量误停用）
     if body.get("testUrl"):
@@ -650,8 +727,10 @@ async def put_settings(body: dict):
     body = {**cur, **body}
     body.pop("relayExits", None)
     for key in ("clashPort", "inboundPort", "probeInterval", "randomRotateInterval", "offlineGraceFails"):
-        if key not in body:
+        if key not in body or body[key] is None:
             continue
+        if isinstance(body[key], bool):
+            raise HTTPException(status_code=422, detail=f"{key} 必须是整数")
         try:
             value = int(body[key])
         except (TypeError, ValueError):
