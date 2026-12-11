@@ -821,6 +821,17 @@ fn validate_custom_singbox_config(cfg: &Value) -> ApiResult<()> {
             }
         }
         if let Some(clash) = exp.get("clash_api").and_then(|v| v.as_object()) {
+            for key in ["external_ui", "external_ui_download_url"] {
+                if clash
+                    .get(key)
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| !s.trim().is_empty())
+                {
+                    return Err(ApiError::unprocessable(format!(
+                        "自定义配置禁止指定 clash_api.{key}"
+                    )));
+                }
+            }
             if let Some(ctrl) = clash.get("external_controller").and_then(|v| v.as_str()) {
                 let trimmed = ctrl.trim();
                 let host = trimmed
@@ -833,6 +844,26 @@ fn validate_custom_singbox_config(cfg: &Value) -> ApiResult<()> {
                         "clash_api.external_controller 仅允许监听回环地址",
                     ));
                 }
+            }
+        }
+    }
+    // 规则集/地理库等本地路径同样会让 sing-box 在任意位置读写文件。
+    if let Some(route) = obj.get("route").and_then(|v| v.as_object()) {
+        let has_path = |v: Option<&Value>| {
+            v.and_then(|x| x.get("path"))
+                .and_then(|p| p.as_str())
+                .is_some_and(|s| !s.trim().is_empty())
+        };
+        if has_path(route.get("geoip")) || has_path(route.get("geosite")) {
+            return Err(ApiError::unprocessable(
+                "自定义配置禁止指定 route.geoip/geosite.path",
+            ));
+        }
+        if let Some(sets) = route.get("rule_set").and_then(|v| v.as_array()) {
+            if sets.iter().any(|s| has_path(Some(s))) {
+                return Err(ApiError::unprocessable(
+                    "自定义配置禁止指定 route.rule_set[].path",
+                ));
             }
         }
     }
@@ -2485,6 +2516,22 @@ mod tests {
         )
         .await;
         assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+
+        // 自定义 config 的 external_ui / rule_set.path 同样可读写任意路径，必须拒绝
+        for evil in [
+            json!({ "experimental": { "clash_api": { "external_controller": "127.0.0.1:9095", "external_ui": "/" } } }),
+            json!({ "route": { "rule_set": [{ "type": "local", "tag": "x", "path": "/etc/passwd" }] } }),
+            json!({ "route": { "geoip": { "path": "/tmp/geo.db" } } }),
+        ] {
+            let (st, body) = call(
+                router.clone(),
+                "POST",
+                "/api/config/apply",
+                Some(json!({ "config": evil })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        }
 
         // PATCH 重复订阅 URL 返回 409
         let (s1, sub1) = call(

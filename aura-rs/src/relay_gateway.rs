@@ -10,10 +10,10 @@
 //!      将 `relay-auto-<id>` 切换到分组环上的下一个存活节点（刷新粘滞窗口与实时状态），
 //!      随后将本次连接也直接转发到切换后的新出口，后续再用常规凭据请求即保持在该新 IP 节点。
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -42,6 +42,12 @@ const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
 const ROTATE_PROBE_TIMEOUT_MS: u64 = 2000;
 const ROTATE_MAX_PROBE_CANDIDATES: usize = 4;
 const ROTATE_TOTAL_BUDGET: Duration = Duration::from_millis(3500);
+/// 单次切 IP 调用（含排队、读选择器、测活、PUT）的总上限，超时按「切换失败、继续转发当前出口」处理。
+const ROTATE_CALL_TIMEOUT: Duration = Duration::from_secs(8);
+/// 网关全部对外监听器共享的最大并发连接数，防止连接堆积耗尽 fd。
+const MAX_GATEWAY_CONNECTIONS: usize = 4096;
+/// 记住最近多少条「relay_id + 内部端口 → 对外端口」规划，用于回滚旧配置时还原对外端口。
+const PORT_HISTORY_LIMIT: usize = 64;
 
 /// 支持的「切下一个 IP 节点」触发后缀（大小写不敏感）。
 const ROTATE_SUFFIXES: &[&str] = &[
@@ -144,6 +150,8 @@ pub struct ClashRelayRotator {
     locks: StdMutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// 切换成功后的联动回调（例如刷新粘滞计时器、更新 Stats 当前出口）。
     hooks: StdMutex<Vec<Arc<SwitchHookFn>>>,
+    /// 每个 relay 最近一次完成切换的时刻：排队期间已有人切过就合并，不再重复推进。
+    last_done: StdMutex<HashMap<String, Instant>>,
 }
 
 impl ClashRelayRotator {
@@ -154,7 +162,34 @@ impl ClashRelayRotator {
             http,
             locks: StdMutex::new(HashMap::new()),
             hooks: StdMutex::new(Vec::new()),
+            last_done: StdMutex::new(HashMap::new()),
         }
+    }
+
+    /// 在阻塞线程池读取切换所需的 DB 快照，避免同步 SQLite 卡住 tokio worker。
+    async fn load_rotation_inputs(
+        &self,
+        relay_id: &str,
+    ) -> Result<Option<(RelayDomain, Vec<Node>, Value)>, String> {
+        let db = Arc::clone(&self.db);
+        let rid = relay_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let relays = db
+                .list_relay_domains()
+                .map_err(|e| format!("读取 relay_domains 失败: {e}"))?;
+            let Some(rd) = relays.into_iter().find(|r| r.id == rid) else {
+                return Ok(None);
+            };
+            let nodes = db
+                .list_nodes(None, None, None)
+                .map_err(|e| format!("读取节点列表失败: {e}"))?;
+            let settings = db
+                .get_setting_or("system", json!({}))
+                .unwrap_or_else(|_| json!({}));
+            Ok(Some((rd, nodes, settings)))
+        })
+        .await
+        .map_err(|e| format!("读取切换数据任务失败: {e}"))?
     }
 
     /// 注册切换成功回调 `fn(relay_id, new_outbound_tag)`。
@@ -299,20 +334,24 @@ impl ClashRelayRotator {
 impl RelayRotator for ClashRelayRotator {
     fn rotate_next<'a>(&'a self, relay_id: &'a str) -> BoxFut<'a, Result<Option<String>, String>> {
         Box::pin(async move {
+            let queued_at = Instant::now();
             let relay_mutex = self.lock_for(relay_id);
             let _guard = relay_mutex.lock().await;
+            // 排队期间别的连接已经完成了一次切换：合并这批并发请求，不再连续推进多个节点。
+            let coalesced = self
+                .last_done
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(relay_id)
+                .is_some_and(|done| *done > queued_at);
+            if coalesced {
+                return Ok(None);
+            }
 
-            let relays = self
-                .db
-                .list_relay_domains()
-                .map_err(|e| format!("读取 relay_domains 失败: {e}"))?;
-            let Some(rd) = relays.iter().find(|r| r.id == relay_id) else {
+            let Some((rd, mut nodes, settings)) = self.load_rotation_inputs(relay_id).await? else {
                 return Ok(None);
             };
-            let mut nodes = self
-                .db
-                .list_nodes(None, None, None)
-                .map_err(|e| format!("读取节点列表失败: {e}"))?;
+            let rd = &rd;
             nodes.retain(|n| {
                 n.base.status.as_deref() != Some("disabled") && Self::relay_group_matches(rd, n)
             });
@@ -324,10 +363,6 @@ impl RelayRotator for ClashRelayRotator {
                     .then_with(|| a.id.cmp(&b.id))
             });
 
-            let settings = self
-                .db
-                .get_setting_or("system", json!({}))
-                .unwrap_or_else(|_| json!({}));
             let test_url = crate::scheduler::normalize_test_url(
                 settings.get("testUrl").and_then(|v| v.as_str()),
             );
@@ -403,11 +438,24 @@ impl RelayRotator for ClashRelayRotator {
                     break;
                 }
             }
-            // 快速测活全超时（例如探测目标短时抖动）时，按环推进到首个优先候选，确保切 IP 指令生效。
-            let target = chosen.unwrap_or_else(|| ordered_cands[0].clone());
+            // 候选全部测活失败/超时：保持当前出口，绝不把所有用户切到一个未验证（可能已死）的节点，
+            // 也不触发粘滞刷新钩子，让后台探活仍可按正常节奏纠偏。
+            let Some(target) = chosen else {
+                tracing::warn!(
+                    relay_id = %relay_id,
+                    selector = %selector_tag,
+                    current = ?current_tag,
+                    "切 IP 请求的候选节点全部测活失败，保持当前出口"
+                );
+                return Ok(None);
+            };
 
             self.select_outbound(&base, secret.as_deref(), &selector_tag, &target)
                 .await?;
+            self.last_done
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(relay_id.to_string(), Instant::now());
 
             let hooks = self.hooks.lock().unwrap_or_else(|e| e.into_inner()).clone();
             for hook in hooks {
@@ -444,10 +492,15 @@ struct ActiveListener {
 /// 中转入口透明前置网关：管理所有 `relay_domains` 的对外端口监听与内部回环端口规划。
 pub struct RelayGateway {
     rotator: Arc<dyn RelayRotator>,
-    /// relay_id -> 稳定分配的本机回环内部端口（供 sing-box `in-relay-<id>` 监听）。
-    backend_ports: StdMutex<BTreeMap<String, u16>>,
+    /// relay_id -> (稳定分配的本机回环内部端口, 规划时对应的对外端口)。
+    backend_ports: StdMutex<BTreeMap<String, (u16, i64)>>,
+    /// 最近的 (relay_id, 内部端口, 对外端口) 规划记录：对外端口变化时内部端口也一定换新，
+    /// 因此 (relay_id, 内部端口) 可以唯一还原某份配置当时对应的对外端口（回滚用）。
+    port_history: StdMutex<VecDeque<(String, u16, i64)>>,
     /// relay_id -> 正在运行的对外监听器。
     listeners: tokio::sync::Mutex<BTreeMap<String, ActiveListener>>,
+    /// 全部监听器共享的并发连接上限。
+    conn_limit: Arc<tokio::sync::Semaphore>,
 }
 
 impl std::fmt::Debug for RelayGateway {
@@ -468,7 +521,9 @@ impl RelayGateway {
         Self {
             rotator,
             backend_ports: StdMutex::new(BTreeMap::new()),
+            port_history: StdMutex::new(VecDeque::new()),
             listeners: tokio::sync::Mutex::new(BTreeMap::new()),
+            conn_limit: Arc::new(tokio::sync::Semaphore::new(MAX_GATEWAY_CONNECTIONS)),
         }
     }
 
@@ -478,8 +533,117 @@ impl RelayGateway {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .map(|(k, v)| (k.clone(), i64::from(*v)))
+            .map(|(k, (bp, _))| (k.clone(), i64::from(*bp)))
             .collect()
+    }
+
+    fn record_history(&self, relay_id: &str, backend: u16, public: i64) {
+        let mut hist = self.port_history.lock().unwrap_or_else(|e| e.into_inner());
+        hist.retain(|(id, bp, _)| !(id == relay_id && *bp == backend));
+        hist.push_back((relay_id.to_string(), backend, public));
+        while hist.len() > PORT_HISTORY_LIMIT {
+            hist.pop_front();
+        }
+    }
+
+    fn history_public_port(&self, relay_id: &str, backend: u16) -> Option<i64> {
+        self.port_history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .rev()
+            .find(|(id, bp, _)| id == relay_id && *bp == backend)
+            .map(|(_, _, public)| *public)
+    }
+
+    /// 某份配置里由网关接管的中转入口：`relay_id -> (内部端口, 账号, 密码, 对外端口)`。
+    ///
+    /// 对外端口优先取规划历史（保证回滚旧配置时还原旧对外端口），历史缺失（进程重启后）才回落 DB。
+    fn routes_from_config(
+        &self,
+        config: &Value,
+        relay_domains: &[Value],
+    ) -> BTreeMap<String, (u16, String, String, i64)> {
+        let db_ports: HashMap<String, i64> = relay_domains
+            .iter()
+            .filter_map(|rd| {
+                let id = rd.get("id").and_then(|v| v.as_str())?.trim().to_string();
+                let port = safe_int(&rd.get("port").cloned().unwrap_or(json!(0)), 0);
+                (!id.is_empty()).then_some((id, port))
+            })
+            .collect();
+        let mut out = BTreeMap::new();
+        let Some(inbounds) = config.get("inbounds").and_then(|v| v.as_array()) else {
+            return out;
+        };
+        for ib in inbounds {
+            let Some(rd_id) = ib
+                .get("tag")
+                .and_then(|v| v.as_str())
+                .and_then(|t| t.strip_prefix("in-relay-"))
+            else {
+                continue;
+            };
+            // 只有被映射到 127.0.0.1 回环的 in-relay-<id> 才需要网关接管对外端口
+            if ib.get("listen").and_then(|v| v.as_str()) != Some("127.0.0.1") {
+                continue;
+            }
+            let bp = safe_int(&ib.get("listen_port").cloned().unwrap_or(json!(0)), 0);
+            if !(1..=65535).contains(&bp) {
+                continue;
+            }
+            let bp = bp as u16;
+            let Some(public) = self
+                .history_public_port(rd_id, bp)
+                .or_else(|| db_ports.get(rd_id).copied())
+                .filter(|p| (1..=65535).contains(p))
+            else {
+                continue;
+            };
+            let user_of = |key: &str, default: &str| {
+                ib.get("users")
+                    .and_then(|u| u.get(0))
+                    .and_then(|u| u.get(key))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(default)
+                    .to_string()
+            };
+            out.insert(
+                rd_id.to_string(),
+                (
+                    bp,
+                    user_of("username", DEFAULT_RELAY_USER),
+                    user_of("password", DEFAULT_SS_PASS),
+                    public,
+                ),
+            );
+        }
+        out
+    }
+
+    /// 应用某份配置后网关需要监听的对外端口（供 apply 前的端口占用预检）。
+    pub fn public_ports_for_config(&self, config: &Value, relay_domains: &[Value]) -> Vec<i64> {
+        self.routes_from_config(config, relay_domains)
+            .values()
+            .map(|(_, _, _, public)| *public)
+            .collect()
+    }
+
+    /// 释放与给定端口冲突的对外监听器（sing-box 将直接监听这些端口时，必须先让出）。
+    pub async fn release_ports(&self, ports: &BTreeSet<i64>) {
+        let mut active = self.listeners.lock().await;
+        let ids: Vec<String> = active
+            .iter()
+            .filter(|(_, item)| ports.contains(&i64::from(item.bind_addr.port())))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in ids {
+            if let Some(old) = active.remove(&id) {
+                let _ = old.stop_tx.send(true);
+                old.join.abort();
+            }
+        }
     }
 
     /// 为本次配置构建规划每个有效 `relay_domains` 对应的 `127.0.0.1` 内部端口。
@@ -514,7 +678,7 @@ impl RelayGateway {
             .map(|n| safe_int(&n.get("port").cloned().unwrap_or(json!(0)), 0))
             .filter(|p| (1..=65535).contains(p))
             .collect();
-        let mut valid_ids: Vec<String> = Vec::new();
+        let mut valid: Vec<(String, i64)> = Vec::new();
         for rd in relay_domains {
             let rd_id = rd
                 .get("id")
@@ -528,18 +692,22 @@ impl RelayGateway {
                 continue;
             }
             used_public.insert(rd_port);
-            valid_ids.push(rd_id);
+            valid.push((rd_id, rd_port));
         }
 
-        let valid_set: HashSet<&str> = valid_ids.iter().map(|s| s.as_str()).collect();
+        let valid_set: HashSet<&str> = valid.iter().map(|(s, _)| s.as_str()).collect();
         let mut guard = self.backend_ports.lock().unwrap_or_else(|e| e.into_inner());
         guard.retain(|id, _| valid_set.contains(id.as_str()));
 
         let mut taken = forbidden;
-        for id in &valid_ids {
-            if let Some(&existing) = guard.get(id) {
+        for (id, public) in &valid {
+            if let Some(&(existing, old_public)) = guard.get(id) {
                 let p = i64::from(existing);
-                if !taken.contains(&p) {
+                if old_public != *public {
+                    // 对外端口变了：内部端口必须换新，保证 (relay_id, 内部端口) 唯一对应一个对外端口。
+                    taken.insert(p);
+                    guard.remove(id);
+                } else if !taken.contains(&p) {
                     taken.insert(p);
                 } else {
                     guard.remove(id);
@@ -547,7 +715,7 @@ impl RelayGateway {
             }
         }
 
-        for id in valid_ids {
+        for (id, public) in valid {
             if guard.contains_key(&id) {
                 continue;
             }
@@ -564,13 +732,14 @@ impl RelayGateway {
             }
             if let Some(port_u16) = chosen {
                 taken.insert(i64::from(port_u16));
-                guard.insert(id, port_u16);
+                self.record_history(&id, port_u16, public);
+                guard.insert(id, (port_u16, public));
             }
         }
 
         guard
             .iter()
-            .map(|(k, v)| (k.clone(), i64::from(*v)))
+            .map(|(k, (bp, _))| (k.clone(), i64::from(*bp)))
             .collect()
     }
 
@@ -590,124 +759,103 @@ impl RelayGateway {
             .and_then(|v| v.as_str())
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(DEFAULT_LISTEN_IP);
-        let listen_ip: IpAddr = listen_ip_str
-            .trim()
-            .parse()
-            .unwrap_or_else(|_| IpAddr::from([0, 0, 0, 0]));
-
-        // 从 config["inbounds"] 提取每个 in-relay-<id> 实际写入的 listen_port 和账密
-        let mut backend_map: HashMap<String, (u16, String, String)> = HashMap::new();
-        if let Some(inbounds) = config.get("inbounds").and_then(|v| v.as_array()) {
-            for ib in inbounds {
-                let Some(tag) = ib.get("tag").and_then(|v| v.as_str()) else {
-                    continue;
-                };
-                let Some(rd_id) = tag.strip_prefix("in-relay-") else {
-                    continue;
-                };
-                let listen = ib.get("listen").and_then(|v| v.as_str()).unwrap_or("");
-                // 只有被映射到 127.0.0.1 回环的 in-relay-<id> 才需要网关接管对外端口
-                if listen != "127.0.0.1" {
-                    continue;
-                }
-                let bp = safe_int(&ib.get("listen_port").cloned().unwrap_or(json!(0)), 0);
-                if !(1..=65535).contains(&bp) {
-                    continue;
-                }
-                let user = ib
-                    .get("users")
-                    .and_then(|u| u.get(0))
-                    .and_then(|u| u.get("username"))
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(DEFAULT_RELAY_USER)
-                    .to_string();
-                let pass = ib
-                    .get("users")
-                    .and_then(|u| u.get(0))
-                    .and_then(|u| u.get("password"))
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(DEFAULT_SS_PASS)
-                    .to_string();
-                backend_map.insert(rd_id.to_string(), (bp as u16, user, pass));
+        // 解析失败绝不静默回落 0.0.0.0（会把入口暴露到全部网卡）：停掉网关监听并报错。
+        let listen_ip: IpAddr = match listen_ip_str.trim().parse() {
+            Ok(ip) => ip,
+            Err(_) => {
+                self.stop_all().await;
+                return Err(format!(
+                    "listenIp 不是合法 IP（{listen_ip_str}），中转前置网关未监听"
+                ));
             }
-        }
+        };
 
-        let mut desired: BTreeMap<String, (SocketAddr, RelayRoute)> = BTreeMap::new();
-        for rd in relay_domains {
-            let rd_id = rd
-                .get("id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            let public_port = safe_int(&rd.get("port").cloned().unwrap_or(json!(0)), 0);
-            if rd_id.is_empty() || !(1..=65535).contains(&public_port) {
-                continue;
-            }
-            let Some(&(backend_port, ref user, ref pass)) = backend_map.get(&rd_id) else {
-                continue;
-            };
-            let bind_addr = SocketAddr::new(listen_ip, public_port as u16);
-            let route = RelayRoute {
-                relay_id: rd_id.clone(),
-                backend_port,
-                expected_user: user.clone(),
-                expected_pass: pass.clone(),
-            };
-            desired.insert(rd_id, (bind_addr, route));
-        }
+        let desired: BTreeMap<String, (SocketAddr, RelayRoute)> = self
+            .routes_from_config(config, relay_domains)
+            .into_iter()
+            .map(|(rd_id, (backend_port, user, pass, public))| {
+                let bind_addr = SocketAddr::new(listen_ip, public as u16);
+                let route = RelayRoute {
+                    relay_id: rd_id.clone(),
+                    backend_port,
+                    expected_user: user,
+                    expected_pass: pass,
+                };
+                (rd_id, (bind_addr, route))
+            })
+            .collect();
 
         self.reconcile_desired(desired).await
     }
 
     /// 直接按目标路由表调和监听器（测试与生产共用）。
+    ///
+    /// 单个入口绑定失败不影响其它入口：先尝试绑定新地址，成功后才替换旧监听器；
+    /// 全部处理完后若有失败，汇总成一条错误返回（调用方记录告警，不拖垮 sing-box）。
     pub async fn reconcile_desired(
         &self,
         desired: BTreeMap<String, (SocketAddr, RelayRoute)>,
     ) -> Result<(), String> {
         let mut active = self.listeners.lock().await;
 
-        // 1. 先停掉已删除或改了对外监听地址/端口的旧监听器（释放旧端口避免同端口换 IP 冲突）
-        let to_remove: Vec<String> = active
-            .iter()
-            .filter_map(|(id, item)| match desired.get(id) {
-                Some((addr, _)) if *addr == item.bind_addr => None,
-                _ => Some(id.clone()),
-            })
+        // 1. 停掉已删除的入口
+        let removed: Vec<String> = active
+            .keys()
+            .filter(|id| !desired.contains_key(*id))
+            .cloned()
             .collect();
-        for id in to_remove {
+        for id in removed {
             if let Some(old) = active.remove(&id) {
                 let _ = old.stop_tx.send(true);
                 old.join.abort();
             }
         }
 
-        // 2. 更新保留监听器的内存路由，或为新增/改端口条目绑定新 TcpListener
-        let mut newly_bound: Vec<(String, TcpListener, SocketAddr, RelayRoute)> = Vec::new();
+        // 2. 地址不变的只刷新内存路由；新增/改地址的先绑新地址，成功后再替换
+        let mut errors: Vec<String> = Vec::new();
         for (id, (bind_addr, route)) in desired {
             if let Some(existing) = active.get(&id) {
-                *existing.route.write().unwrap_or_else(|e| e.into_inner()) = route;
-                continue;
-            }
-            match TcpListener::bind(bind_addr).await {
-                Ok(listener) => {
-                    newly_bound.push((id, listener, bind_addr, route));
-                }
-                Err(e) => {
-                    return Err(format!("中转入口端口绑定失败 ({bind_addr}): {e}"));
+                if existing.bind_addr == bind_addr {
+                    *existing.route.write().unwrap_or_else(|e| e.into_inner()) = route;
+                    continue;
                 }
             }
-        }
-
-        for (id, listener, bind_addr, route) in newly_bound {
+            let listener = match TcpListener::bind(bind_addr).await {
+                Ok(l) => l,
+                Err(first_err) => {
+                    // 同端口仅换监听 IP 时，旧监听器自己可能占着该端口：让出后重试一次。
+                    let same_port = active
+                        .get(&id)
+                        .is_some_and(|old| old.bind_addr.port() == bind_addr.port());
+                    if !same_port {
+                        errors.push(format!("中转入口端口绑定失败 ({bind_addr}): {first_err}"));
+                        continue;
+                    }
+                    if let Some(old) = active.remove(&id) {
+                        let _ = old.stop_tx.send(true);
+                        old.join.abort();
+                        let _ = old.join.await;
+                    }
+                    match TcpListener::bind(bind_addr).await {
+                        Ok(l) => l,
+                        Err(e) => {
+                            errors.push(format!("中转入口端口绑定失败 ({bind_addr}): {e}"));
+                            continue;
+                        }
+                    }
+                }
+            };
+            if let Some(old) = active.remove(&id) {
+                let _ = old.stop_tx.send(true);
+                old.join.abort();
+            }
             let route_arc = Arc::new(RwLock::new(route));
             let (stop_tx, stop_rx) = watch::channel(false);
             let rotator = Arc::clone(&self.rotator);
             let route_for_loop = Arc::clone(&route_arc);
+            let conn_limit = Arc::clone(&self.conn_limit);
             let join = tokio::spawn(async move {
-                accept_loop(listener, route_for_loop, rotator, stop_rx).await;
+                accept_loop(listener, route_for_loop, rotator, conn_limit, stop_rx).await;
             });
             active.insert(
                 id,
@@ -720,7 +868,11 @@ impl RelayGateway {
             );
         }
 
-        Ok(())
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("；"))
+        }
     }
 
     /// 停止全部对外监听器（sing-box 停止时联动调用）。
@@ -743,6 +895,7 @@ async fn accept_loop(
     listener: TcpListener,
     route: Arc<RwLock<RelayRoute>>,
     rotator: Arc<dyn RelayRotator>,
+    conn_limit: Arc<tokio::sync::Semaphore>,
     mut stop_rx: watch::Receiver<bool>,
 ) {
     loop {
@@ -755,9 +908,16 @@ async fn accept_loop(
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, _peer)) => {
+                        // 超过并发上限直接关闭新连接，避免慢连接/排队切 IP 堆积耗尽 fd。
+                        let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
+                            tracing::warn!("中转前置网关并发连接已达上限，拒绝新连接");
+                            drop(stream);
+                            continue;
+                        };
                         let snap = route.read().unwrap_or_else(|e| e.into_inner()).clone();
                         let rot = Arc::clone(&rotator);
                         tokio::spawn(async move {
+                            let _permit = permit;
                             let _ = handle_client_conn(stream, snap, rot).await;
                         });
                     }
@@ -858,9 +1018,7 @@ async fn handle_socks5_conn(
 
     // 3. 若命中切 IP 后缀，在回复客户端认证成功前同步完成 selector 切换，彻底消除时序竞态！
     if auth == RelayAuthOutcome::RotateNext {
-        if let Err(e) = rotator.rotate_next(&route.relay_id).await {
-            tracing::warn!(relay_id = %route.relay_id, error = %e, "切 IP 失败，继续转发当前出口");
-        }
+        rotate_with_timeout(rotator.as_ref(), &route.relay_id).await;
     }
 
     // 4. 连接本机 sing-box 回环入站并完成内部 SOCKS5 认证握手
@@ -1039,9 +1197,7 @@ async fn handle_http_conn(
     }
 
     if auth == RelayAuthOutcome::RotateNext {
-        if let Err(e) = rotator.rotate_next(&route.relay_id).await {
-            tracing::warn!(relay_id = %route.relay_id, error = %e, "HTTP 代理触发切 IP 失败，继续转发");
-        }
+        rotate_with_timeout(rotator.as_ref(), &route.relay_id).await;
     }
 
     let backend_addr = SocketAddr::from(([127, 0, 0, 1], route.backend_port));
@@ -1089,6 +1245,19 @@ async fn handle_http_conn(
 
 fn find_double_crlf(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+/// 执行一次切 IP，带总超时；失败或超时只记告警，连接继续走当前出口。
+async fn rotate_with_timeout(rotator: &dyn RelayRotator, relay_id: &str) {
+    match tokio::time::timeout(ROTATE_CALL_TIMEOUT, rotator.rotate_next(relay_id)).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => {
+            tracing::warn!(relay_id = %relay_id, error = %e, "切 IP 失败，继续转发当前出口");
+        }
+        Err(_) => {
+            tracing::warn!(relay_id = %relay_id, "切 IP 超时，继续转发当前出口");
+        }
+    }
 }
 
 fn decode_basic_auth(header_val: &str) -> Option<(String, String)> {
@@ -1597,6 +1766,177 @@ mod tests {
                 ("r1".to_string(), "out-socks5-52003".to_string()),
                 ("r1".to_string(), "out-socks5-52001".to_string()),
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn rotation_keeps_current_exit_when_every_candidate_fails_probe() {
+        use axum::{
+            extract::{Path, State},
+            routing::get,
+            Json, Router,
+        };
+
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        db.init_db().unwrap();
+        for (name, port, status) in [
+            ("n1", 52001, "online"),
+            ("n2", 52002, "offline"),
+            ("n3", 52003, "offline"),
+        ] {
+            db.create_node(&crate::types::NodeCreate {
+                name: name.into(),
+                protocol: "socks5".into(),
+                port: Some(port),
+                status: Some(status.into()),
+                raw_config: Some(json!({"server": "1.2.3.4", "server_port": 1080})),
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        db.upsert_relay_domains(&[RelayDomain {
+            id: "r1".into(),
+            domain: "relay.example".into(),
+            port: 33440,
+            auth_user: Some("u".into()),
+            auth_pass: Some("p".into()),
+            groups: vec![],
+        }])
+        .unwrap();
+
+        let current_sel = Arc::new(StdMutex::new("out-socks5-52001".to_string()));
+        let puts = Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .route(
+                "/proxies/:tag",
+                get(|State((sel, _)): State<(Arc<StdMutex<String>>, Arc<AtomicUsize>)>| async move {
+                    let now = sel.lock().unwrap().clone();
+                    Json(json!({"now": now, "all": []}))
+                })
+                .put(
+                    |State((_, puts)): State<(Arc<StdMutex<String>>, Arc<AtomicUsize>)>| async move {
+                        puts.fetch_add(1, Ordering::SeqCst);
+                        axum::http::StatusCode::NO_CONTENT
+                    },
+                ),
+            )
+            .route(
+                "/proxies/:tag/delay",
+                get(|Path(_tag): Path<String>| async move {
+                    axum::http::StatusCode::GATEWAY_TIMEOUT
+                }),
+            )
+            .with_state((Arc::clone(&current_sel), Arc::clone(&puts)));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let clash_port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let base = format!("http://127.0.0.1:{clash_port}");
+        let rotator = ClashRelayRotator::new(
+            Arc::clone(&db),
+            Arc::new(move || (base.clone(), None)),
+            reqwest::Client::new(),
+        );
+        let hooks = Arc::new(AtomicUsize::new(0));
+        let hooks_cl = Arc::clone(&hooks);
+        rotator.add_switch_hook(move |_, _| {
+            hooks_cl.fetch_add(1, Ordering::SeqCst);
+        });
+
+        let res = rotator.rotate_next("r1").await.unwrap();
+        assert_eq!(res, None, "全部测活失败时不得切到未验证节点");
+        assert_eq!(puts.load(Ordering::SeqCst), 0, "不得调用 PUT 切换 selector");
+        assert_eq!(hooks.load(Ordering::SeqCst), 0, "不得刷新粘滞钩子");
+        assert_eq!(*current_sel.lock().unwrap(), "out-socks5-52001");
+    }
+
+    fn relay_route(id: &str, backend_port: u16) -> RelayRoute {
+        RelayRoute {
+            relay_id: id.to_string(),
+            backend_port,
+            expected_user: "u".to_string(),
+            expected_pass: "p".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn reconcile_keeps_other_relays_when_one_port_is_occupied() {
+        let gw = RelayGateway::new(Arc::new(NoopRelayRotator));
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let busy_port = occupied.local_addr().unwrap().port();
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let free_port = free.local_addr().unwrap().port();
+        drop(free);
+
+        let mut desired = BTreeMap::new();
+        desired.insert(
+            "busy".to_string(),
+            (
+                SocketAddr::from(([127, 0, 0, 1], busy_port)),
+                relay_route("busy", 61001),
+            ),
+        );
+        desired.insert(
+            "ok".to_string(),
+            (
+                SocketAddr::from(([127, 0, 0, 1], free_port)),
+                relay_route("ok", 61002),
+            ),
+        );
+        let err = gw.reconcile_desired(desired).await.unwrap_err();
+        assert!(err.contains(&busy_port.to_string()), "{err}");
+        assert_eq!(
+            gw.active_ports().await,
+            vec![free_port],
+            "其它入口必须照常监听"
+        );
+
+        // 改到被占用端口失败时，旧监听器保持原样不被提前停掉
+        let mut moved = BTreeMap::new();
+        moved.insert(
+            "ok".to_string(),
+            (
+                SocketAddr::from(([127, 0, 0, 1], busy_port)),
+                relay_route("ok", 61002),
+            ),
+        );
+        assert!(gw.reconcile_desired(moved).await.is_err());
+        assert_eq!(gw.active_ports().await, vec![free_port]);
+
+        // sing-box 需要直接监听的端口可以从网关让出
+        gw.release_ports(&BTreeSet::from([i64::from(free_port)]))
+            .await;
+        assert!(gw.active_ports().await.is_empty());
+        drop(occupied);
+        gw.stop_all().await;
+    }
+
+    #[test]
+    fn rollback_config_restores_public_port_it_was_planned_with() {
+        let gw = RelayGateway::new(Arc::new(NoopRelayRotator));
+        let nodes: Vec<Value> = vec![];
+        let old_relays = vec![json!({"id": "r1", "port": 33440})];
+        let old_bp = gw.plan_backend_ports(&nodes, &old_relays, &json!({}), 9095)["r1"];
+        let new_relays = vec![json!({"id": "r1", "port": 33450})];
+        let new_bp = gw.plan_backend_ports(&nodes, &new_relays, &json!({}), 9095)["r1"];
+        assert_ne!(old_bp, new_bp, "对外端口变化必须换新内部端口");
+
+        let cfg_for = |bp: i64| {
+            json!({"inbounds": [{
+                "type": "mixed", "tag": "in-relay-r1", "listen": "127.0.0.1",
+                "listen_port": bp, "users": [{"username": "u", "password": "p"}]
+            }]})
+        };
+        // DB 已是新端口 33450，但回滚到旧配置时网关仍应监听旧对外端口 33440
+        assert_eq!(
+            gw.public_ports_for_config(&cfg_for(old_bp), &new_relays),
+            vec![33440]
+        );
+        assert_eq!(
+            gw.public_ports_for_config(&cfg_for(new_bp), &new_relays),
+            vec![33450]
         );
     }
 }

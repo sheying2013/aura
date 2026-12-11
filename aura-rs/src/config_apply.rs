@@ -709,9 +709,14 @@ pub fn listening_ports() -> BTreeSet<i64> {
 /// 但 sing-box 仍能正常 bind。用 bind 判占用会把可用端口误判成冲突，
 /// 直接把整份配置的应用挡下来（生产上表现为「端口被占用: 33444」启动失败）。
 pub fn detect_port_conflict(config: &Value, skip: &BTreeSet<i64>) -> Option<i64> {
+    first_port_conflict(inbound_ports(config), skip)
+}
+
+/// 在给定端口里找第一个被外部进程监听的端口（口径同 detect_port_conflict）。
+pub fn first_port_conflict(ports: Vec<i64>, skip: &BTreeSet<i64>) -> Option<i64> {
     let listening = listening_ports();
     let have_proc = !listening.is_empty() || std::path::Path::new("/proc/net/tcp").exists();
-    for port in inbound_ports(config) {
+    for port in ports {
         if skip.contains(&port) {
             continue;
         }
@@ -1181,6 +1186,12 @@ impl ConfigManager {
         if self.ctl.is_running() {
             return Ok(());
         }
+        // 这份配置要由 sing-box 直接监听的端口（例如回滚到网关上线前的旧配置、或内部端口分配失败时
+        // in-relay 回落公网端口）若还被网关占着，必须先让出，否则 sing-box 会 bind 失败直接退出。
+        if let Some(gw) = self.relay_gateway() {
+            let ports: BTreeSet<i64> = inbound_ports(config).into_iter().collect();
+            gw.release_ports(&ports).await;
+        }
         let ctl = Arc::clone(&self.ctl);
         let cfg = config.clone();
         call_blocking("启动 sing-box", PROC_CALL_TIMEOUT, move || {
@@ -1204,27 +1215,52 @@ impl ConfigManager {
                 self.timings.clash_budget().as_millis()
             ));
         }
-        if let Err(err) = self.sync_relay_gateway(config).await {
-            let ctl = Arc::clone(&self.ctl);
-            let _ = call_blocking("停止 sing-box", PROC_CALL_TIMEOUT, move || ctl.stop()).await;
-            return Err(err);
-        }
+        // 网关只负责中转入口对外端口：个别入口绑定失败只告警，不能因此停掉承载全部节点的 sing-box
+        // （常见冲突已在 apply 预检里拦截）。
+        self.sync_relay_gateway(config).await;
         self.remember_last_good(config);
         Ok(())
     }
 
-    async fn sync_relay_gateway(&self, config: &Value) -> Result<()> {
+    async fn sync_relay_gateway(&self, config: &Value) {
         let Some(gw) = self.relay_gateway() else {
-            return Ok(());
+            return;
         };
         let relay_domains = self.settings.list_relay_domains().unwrap_or_default();
         let settings_value = self
             .settings
             .get_setting(SETTING_SYSTEM)
             .unwrap_or_else(|| json!({}));
-        gw.sync_with_config(config, &relay_domains, &settings_value)
+        if let Err(e) = gw
+            .sync_with_config(config, &relay_domains, &settings_value)
             .await
-            .map_err(|e| anyhow!(e))
+        {
+            tracing::error!(error = %e, "中转前置网关同步失败，受影响的中转入口暂不可用");
+        }
+    }
+
+    /// apply 预检：网关将要监听、但当前被其它进程占用的中转入口对外端口。
+    async fn relay_public_port_conflict(
+        &self,
+        config: &Value,
+        skip: &BTreeSet<i64>,
+    ) -> Result<Option<i64>> {
+        let Some(gw) = self.relay_gateway() else {
+            return Ok(None);
+        };
+        let relay_domains = self.settings.list_relay_domains().unwrap_or_default();
+        let wanted = gw.public_ports_for_config(config, &relay_domains);
+        if wanted.is_empty() {
+            return Ok(None);
+        }
+        let mut skip = skip.clone();
+        skip.extend(gw.active_ports().await.into_iter().map(i64::from));
+        call_blocking(
+            "检测中转入口端口占用",
+            PROC_CALL_TIMEOUT,
+            move || Ok(first_port_conflict(wanted, &skip)),
+        )
+        .await
     }
 
     async fn stop_relay_gateway(&self) {
@@ -1304,7 +1340,7 @@ impl ConfigManager {
         if !reconcile && self.config_unchanged(&config) {
             // 配置没变化：进程在跑就别动它（重启一次就是几十秒的全节点抖动），仅确保前置网关同步在线。
             if running {
-                self.sync_relay_gateway(&config).await?;
+                self.sync_relay_gateway(&config).await;
                 return Ok(ApplyReport::skipped(generation));
             }
             // 进程没跑：配置一致也要把它拉起来，这里的语义是「确保在跑」。
@@ -1350,12 +1386,17 @@ impl ConfigManager {
                 BTreeSet::new()
             };
             let cfg = config.clone();
+            let skip_for_inbounds = skip.clone();
             let conflict = call_blocking("检测端口占用", PROC_CALL_TIMEOUT, move || {
-                Ok(detect_port_conflict(&cfg, &skip))
+                Ok(detect_port_conflict(&cfg, &skip_for_inbounds))
             })
             .await?;
             if let Some(port) = conflict {
                 return Err(anyhow!("端口被占用: {}", port));
+            }
+            // 中转入口对外端口由网关而非 sing-box 监听，inbound 预检看不到，单独检查。
+            if let Some(port) = self.relay_public_port_conflict(&config, &skip).await? {
+                return Err(anyhow!("中转入口端口被占用: {}", port));
             }
         }
         let previous = self.load_config_from_disk();

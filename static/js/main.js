@@ -3657,6 +3657,14 @@ async function addRelayDomain() {
 const relayEditState = Object.create(null);   // rd.id -> {domain, port, authUser, authPass, groups}
 const relayDirty = new Set(); // 有未保存修改的 rd.id
 
+/** 生成「切IP触发」链接：账密做 URL 编码（含 @ : / # % 时链接才不会被拆错）；
+ *  账密为空时后端实际使用默认账密 relayuser / relaypass，这里保持一致。 */
+function relayRotateUri(ed) {
+    const user = ed.authUser || 'relayuser';
+    const pass = (ed.authPass || 'relaypass') + '-1';
+    return `socks5://${encodeURIComponent(user)}:${encodeURIComponent(pass)}@${ed.domain}:${ed.port}`;
+}
+
 /** 渲染轮询域名卡片（本地编辑 + 保存按钮；保存时才 PUT /api/settings 并显示配置生效结果） */
 function renderRelayDomains() {
     const listEl = document.getElementById('relay-domain-list');
@@ -3672,7 +3680,7 @@ function renderRelayDomains() {
         const ed = relayEditState[rd.id] || { domain: rd.domain, port: rd.port, authUser: rd.authUser, authPass: rd.authPass, groups: [...(rd.groups || [])] };
         const dirty = relayDirty.has(rd.id);
         const uri = `socks5://${ed.authUser || ''}:${ed.authPass || ''}@${ed.domain}:${ed.port}`;
-        const rotateUri = `socks5://${ed.authUser || ''}:${ed.authPass || ''}-1@${ed.domain}:${ed.port}`;
+        const rotateUri = relayRotateUri(ed);
         return `<div id="relay-card-${escapeHtml(rd.id)}" style="border:1px solid rgba(180,165,140,.18); border-radius:8px; padding:14px 16px; background:rgba(11,15,20,.5);">
             <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
                 <span class="relay-card-title" style="font-weight:600; font-size:15px;">域名 ${idx + 1}${dirty ? '<span class="relay-dirty-tag" style="color:#e0b84f; font-size:11px;"> (未保存)</span>' : ''}</span>
@@ -3745,7 +3753,7 @@ function relayEditField(id, field, val) {
         const uriEl = card.querySelector('.relay-uri-text');
         if (uriEl) uriEl.textContent = `socks5://${ed.authUser || ''}:${ed.authPass || ''}@${ed.domain}:${ed.port}`;
         const rotUriEl = card.querySelector('.relay-rotate-uri-text');
-        if (rotUriEl) rotUriEl.textContent = `socks5://${ed.authUser || ''}:${ed.authPass || ''}-1@${ed.domain}:${ed.port}`;
+        if (rotUriEl) rotUriEl.textContent = relayRotateUri(ed);
     }
 }
 

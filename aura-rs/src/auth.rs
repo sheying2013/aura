@@ -8,7 +8,7 @@
 //!
 //! 依赖注入：DB 读写通过 AuthStore trait，不直接依赖 aura::db。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -137,6 +137,24 @@ struct TokenEntry {
 struct State {
     tokens: HashMap<String, TokenEntry>,
     failures: HashMap<String, Vec<f64>>,
+    /// 正在进行密码校验的来源 key。
+    inflight: HashSet<String>,
+}
+
+/// 同时进行中的登录校验上限（每个都要跑一次慢哈希）。
+const MAX_INFLIGHT_LOGINS: usize = 8;
+
+/// 进行中登录的登记凭证：无论正常返回、出错还是 future 被取消，Drop 时都会注销。
+struct LoginAttempt<'a> {
+    state: &'a Mutex<State>,
+    key: String,
+}
+
+impl Drop for LoginAttempt<'_> {
+    fn drop(&mut self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.inflight.remove(&self.key);
+    }
 }
 
 pub struct Auth {
@@ -267,6 +285,12 @@ impl Auth {
 
     pub fn login_blocking(&self, username: &str, password: &str, key: &str) -> (Value, bool) {
         let key = if key.is_empty() { "unknown" } else { key };
+        let Some(_attempt) = self.begin_attempt(key) else {
+            return (
+                json!({"ok": false, "error": "尝试过于频繁，请稍后再试"}),
+                false,
+            );
+        };
         {
             let mut state = self.state.lock().unwrap();
             if Self::check_rate_limited_locked(&mut state, key) {
@@ -317,6 +341,9 @@ impl Auth {
         } else {
             client_ip
         };
+        let Some(attempt) = self.begin_attempt(key) else {
+            return json!({"ok": false, "error": "尝试过于频繁，请稍后再试"});
+        };
         {
             let mut state = self.state.lock().unwrap();
             if Self::check_rate_limited_locked(&mut state, key) {
@@ -364,10 +391,28 @@ impl Auth {
                 )
             }
         };
+        drop(attempt);
         if delay {
             tokio::time::sleep(std::time::Duration::from_secs_f64(FAIL_LOCKOUT_SECONDS)).await;
         }
         res
+    }
+
+    /// 登记一次进行中的登录校验：同一来源同时只允许一个、全局并发也有上限，
+    /// 否则并发突发请求会全部绕过「先查限流」的闸门、各自跑一遍 10 万次 PBKDF2 把 CPU 打满。
+    fn begin_attempt(&self, key: &str) -> Option<LoginAttempt<'_>> {
+        let mut state = self.state.lock().unwrap();
+        if Self::check_rate_limited_locked(&mut state, key)
+            || state.inflight.contains(key)
+            || state.inflight.len() >= MAX_INFLIGHT_LOGINS
+        {
+            return None;
+        }
+        state.inflight.insert(key.to_string());
+        Some(LoginAttempt {
+            state: &self.state,
+            key: key.to_string(),
+        })
     }
 
     pub fn verify_token(&self, token: &str) -> bool {
@@ -720,5 +765,28 @@ mod tests {
         assert!(delay);
         let chg = auth.change_password("admin", &huge);
         assert_eq!(chg.get("ok").and_then(|v| v.as_bool()), Some(false));
+    }
+
+    #[test]
+    fn concurrent_login_from_same_key_is_rejected_until_first_finishes() {
+        let (_store, auth) = mk();
+        let first = auth.begin_attempt("7.7.7.7").expect("首个登录应放行");
+        assert!(
+            auth.begin_attempt("7.7.7.7").is_none(),
+            "同一来源并发登录不得再跑一遍慢哈希"
+        );
+        let (res, _) = auth.login_blocking("admin", "admin", "7.7.7.7");
+        assert_eq!(res.get("ok").and_then(|v| v.as_bool()), Some(false));
+        drop(first);
+        let (res, _) = auth.login_blocking("admin", "admin", "7.7.7.7");
+        assert_eq!(res.get("ok").and_then(|v| v.as_bool()), Some(true));
+
+        // 全局并发上限
+        let held: Vec<_> = (0..MAX_INFLIGHT_LOGINS)
+            .map(|i| auth.begin_attempt(&format!("10.0.0.{i}")).unwrap())
+            .collect();
+        assert!(auth.begin_attempt("10.0.1.1").is_none());
+        drop(held);
+        assert!(auth.begin_attempt("10.0.1.1").is_some());
     }
 }
