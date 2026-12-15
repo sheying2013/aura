@@ -54,7 +54,7 @@ def _client_ip(request: Request) -> str:
     return request.client.host if request.client else ""
 
 
-def require_auth(request: Request) -> None:
+def require_auth(request: Request) -> str:
     """所有 /api 请求必须带有效 Bearer token。
 
     兼容 query token（?token=）：EventSource 无法自定义 header，SSE 端点用它带 token。
@@ -73,6 +73,7 @@ def require_auth(request: Request) -> None:
     }
     if auth.is_password_change_required() and (request.method, request.url.path) not in setup_routes:
         raise HTTPException(status_code=403, detail="请先修改初始密码")
+    return token
 
 
 @asynccontextmanager
@@ -109,7 +110,7 @@ async def lifespan(app: FastAPI):
         await config_manager.stop()
 
 
-app = FastAPI(title="SingBox 中转枢纽", lifespan=lifespan)
+app = FastAPI(title="SingBox 中转枢纽", lifespan=lifespan, openapi_url=None)
 
 @app.get("/api/auth/status", dependencies=[Depends(require_auth)])
 def auth_status():
@@ -585,14 +586,16 @@ def get_stats():
     return stats.get_stats()
 
 
-@app.get("/api/stats/stream", dependencies=[Depends(require_auth)])
-async def stats_stream():
+@app.get("/api/stats/stream")
+async def stats_stream(token: str = Depends(require_auth)):
     q = stats.subscribe_sse()
 
     async def gen():
         try:
             while True:
                 payload = await q.get()
+                if not auth.verify_token(token):
+                    return
                 yield f"data: {payload}\n\n"
         finally:
             stats.unsubscribe_sse(q)

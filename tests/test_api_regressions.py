@@ -59,6 +59,33 @@ def test_initial_password_session_is_limited(api_client, tmp_path):
     assert api_client.post("/api/nodes", headers=updated, json=payload).status_code == 201
 
 
+def test_no_public_schema_or_unprotected_management_routes(api_client):
+    for path in ("/docs", "/docs/oauth2-redirect", "/redoc", "/openapi.json"):
+        assert api_client.get(path).status_code == 404
+    for route in app.app.routes:
+        if route.path.startswith("/api/") and route.path != "/api/auth/login":
+            assert any(d.call is app.require_auth for d in route.dependant.dependencies), route.path
+
+
+def test_stats_stream_stops_after_logout(api_client, monkeypatch):
+    async def check():
+        token = auth._issue_token()
+        q = asyncio.Queue()
+        monkeypatch.setattr(app.stats, "subscribe_sse", lambda: q)
+        cleanup = Mock()
+        monkeypatch.setattr(app.stats, "unsubscribe_sse", cleanup)
+        stream = (await app.stats_stream(token)).body_iterator
+        q.put_nowait("first")
+        assert "first" in await stream.__anext__()
+        auth.logout_token(token)
+        q.put_nowait("private")
+        with pytest.raises(StopAsyncIteration):
+            await stream.__anext__()
+        cleanup.assert_called_once_with(q)
+
+    asyncio.run(check())
+
+
 def test_auth_disabled_env_does_not_bypass_api(api_client, monkeypatch):
     monkeypatch.setenv("AUTH_DISABLED", "1")
     assert api_client.get("/api/nodes").status_code == 401

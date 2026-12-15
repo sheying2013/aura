@@ -1039,16 +1039,29 @@ async fn get_stats(State(st): State<AppState>) -> Json<Value> {
     Json(st.stats.get_stats())
 }
 
-async fn stats_stream(State(st): State<AppState>) -> Response {
-    let rx = st.stats.subscribe();
-    let s = stream::unfold(rx, |mut rx| async move {
+async fn stats_stream(State(st): State<AppState>, req: Request) -> Response {
+    let Some(token) = extract_token(req.headers(), req.uri()) else {
+        return ApiError::unauthorized("未登录或登录已过期").into_response();
+    };
+    stats_response(st.stats.subscribe(), st.auth, token)
+}
+
+fn stats_response(
+    rx: tokio::sync::broadcast::Receiver<String>,
+    auth: Arc<Auth>,
+    token: String,
+) -> Response {
+    let s = stream::unfold((rx, auth, token), |(mut rx, auth, token)| async move {
         loop {
             match rx.recv().await {
                 Ok(msg) => {
+                    if !auth.verify_token(&token) {
+                        return None;
+                    }
                     return Some((
                         Ok::<Event, std::convert::Infallible>(Event::default().data(msg)),
-                        rx,
-                    ))
+                        (rx, auth, token),
+                    ));
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(_) => return None,
@@ -2305,6 +2318,22 @@ mod tests {
         let applied = cfg.applied.lock().unwrap().clone();
         assert_eq!(applied.len(), 1);
         assert_eq!(applied[0].as_ref().unwrap()["log"]["level"], json!("debug"));
+    }
+
+    #[tokio::test]
+    async fn stats_stream_stops_after_logout() {
+        let (_, _, _, auth) = build_with_auth(false);
+        let changed = auth.change_password("admin", "newpass123");
+        let token = changed["token"].as_str().unwrap().to_owned();
+        let (tx, rx) = tokio::sync::broadcast::channel(2);
+        let response = stats_response(rx, auth.clone(), token.clone());
+        auth.logout_token(&token);
+        tx.send("private".to_owned()).unwrap();
+        drop(tx);
+        assert!(to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap()
+            .is_empty());
     }
 
     #[tokio::test]
