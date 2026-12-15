@@ -28,6 +28,7 @@ def apply_harness():
         writes, start_snapshots, reload_snapshots, api_snapshots = [], [], [], []
         outcomes = iter(starts)
         namespace = {"Optional": Optional, "Dict": Dict, "Any": Any,
+                     "log_redact": SimpleNamespace(safe_print=Mock()),
                      "_last_good_config": old}
 
         def write(config):
@@ -226,6 +227,7 @@ def reload_harness():
         connections = []
         outcomes = outcomes or {}
         namespace = {"Dict": Dict, "signal": signal, "_last_good_config": old,
+                     "log_redact": SimpleNamespace(safe_print=Mock()),
                      "_begin_operation": Mock(), "is_running": Mock(return_value=True),
                      "_proc": SimpleNamespace(send_signal=Mock()),
                      "_signal_singbox": Mock(return_value=1),

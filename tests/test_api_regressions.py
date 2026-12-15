@@ -32,14 +32,16 @@ def api_client(tmp_path, monkeypatch):
         db._conn.close()
 
 
-def login(http):
-    response = http.post("/api/auth/login", json={"username": "admin", "password": "admin"})
+def login(http, password="admin"):
+    response = http.post("/api/auth/login", json={"username": "admin", "password": password})
     assert response.status_code == 200
     return response.json()
 
 
-def test_initial_password_session_is_limited(api_client):
-    session = login(api_client)
+def test_initial_password_session_is_limited(api_client, tmp_path):
+    password = auth.bootstrap(str(tmp_path / auth.INITIAL_PASSWORD_FILE))
+    assert password and password != "admin"
+    session = login(api_client, password)
     assert session["passwordChangeRequired"]
     headers = {"Authorization": "Bearer " + session["token"]}
     assert api_client.get("/api/auth/check", headers=headers).status_code == 200
@@ -50,11 +52,17 @@ def test_initial_password_session_is_limited(api_client):
     assert api_client.post("/api/nodes", headers=headers, json=payload).status_code == 403
     assert db.list_nodes() == []
     response = api_client.post("/api/auth/change-password", headers=headers,
-                               json={"oldPassword": "admin", "newPassword": "new-password"})
+                               json={"oldPassword": password, "newPassword": "new-password"})
     assert response.status_code == 200
     assert api_client.get("/api/nodes", headers=headers).status_code == 401
     updated = {"Authorization": "Bearer " + response.json()["token"]}
     assert api_client.post("/api/nodes", headers=updated, json=payload).status_code == 201
+
+
+def test_auth_disabled_env_does_not_bypass_api(api_client, monkeypatch):
+    monkeypatch.setenv("AUTH_DISABLED", "1")
+    assert api_client.get("/api/nodes").status_code == 401
+    assert api_client.put("/api/settings", json={}).status_code == 401
 
 
 def test_xff_does_not_control_failure_bucket(api_client, monkeypatch):

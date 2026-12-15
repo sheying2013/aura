@@ -651,9 +651,57 @@ function formatUptime(seconds) {
     return `${hrs}:${mins}:${secs}`;
 }
 
+const SENSITIVE_KEY_JS = '(?:password[_-]?hash|password|passwd|pwd|pass|access[_-]?token|refresh[_-]?token|id[_-]?token|token[_-]?hash|token|client[_-]?secret|secret|api[_-]?key|apikey|authorization|auth[_-]?(?:pass|password|user|token|key)|authuser|authpass|ss[_-]?pass|sspass|mainauth(?:user|pass)|cookie|set-cookie|psk|private[_-]?key|uuid|sub[_-]?(?:url|token|link)|subscription(?:[_-]?(?:url|token|link))?|clash[_-]?secret|clashsecret)';
+const REDACT_URL_RE = /\b((?:https?|wss?|socks5h?|socks4a?|https?-proxy|hysteria2?|hy2|tuic|trojan|vless|vmess|ssr?|wireguard|wg):\/\/)([^\s"'<>]+)/gi;
+const REDACT_AUTH_HEADER_RE = /\b(Authorization|Proxy-Authorization)\s*:\s*(?:Bearer\s+|Basic\s+)?[^\s,;]+/gi;
+const REDACT_COOKIE_HEADER_RE = /\b(Cookie|Set-Cookie)\s*:\s*[^\s,;]+(?:\s*;\s*[^\s,;]+)*/gi;
+const REDACT_BEARER_RE = /\bBearer\s+[A-Za-z0-9._~+/=-]+/gi;
+const REDACT_BASIC_RE = /\bBasic\s+[A-Za-z0-9+/=]{8,}/gi;
+const REDACT_JSON_KV_RE = new RegExp('("(?:' + SENSITIVE_KEY_JS + ')"\\s*:\\s*)"(?:\\\\.|[^"\\\\])*"', 'gi');
+const REDACT_QUOTED_KV_RE = new RegExp('("(?:' + SENSITIVE_KEY_JS + ')"\\s*[:=]\\s*)([^"{\\s,;}\\[\\]]+)', 'gi');
+const REDACT_PLAIN_KV_RE = new RegExp('\\b(' + SENSITIVE_KEY_JS + ')\\s*([:=])\\s*(?:"(?:\\\\.|[^"\\\\])*"|\'[^\']*\'|[^\\s,;}\\[\\]]+)', 'gi');
+
+function redactUri(scheme, raw) {
+    if (!raw || raw.indexOf('[REDACTED]') !== -1) return scheme + raw;
+    let rest = raw, suffix = '';
+    while (rest && '.,;:!?)]}'.indexOf(rest[rest.length - 1]) !== -1) {
+        suffix = rest[rest.length - 1] + suffix;
+        rest = rest.slice(0, -1);
+    }
+    const lower = scheme.toLowerCase();
+    const httpLike = ['http://', 'https://', 'ws://', 'wss://'].indexOf(lower) !== -1;
+    const proxyLike = ['socks://', 'socks5://', 'socks5h://', 'socks4://', 'socks4a://', 'http-proxy://', 'https-proxy://'].indexOf(lower) !== -1;
+    if (!httpLike && !proxyLike) return scheme + '[REDACTED]' + suffix;
+    let cut = rest.length;
+    for (const ch of ['/', '?', '#']) {
+        const pos = rest.indexOf(ch);
+        if (pos !== -1 && pos < cut) cut = pos;
+    }
+    let authority = rest.slice(0, cut);
+    const tail = rest.slice(cut);
+    const at = authority.lastIndexOf('@');
+    if (at !== -1) authority = '***:***@' + authority.slice(at + 1);
+    if (!tail) return scheme + authority + suffix;
+    return scheme + authority + (httpLike ? '/[REDACTED]' : '[REDACTED]') + suffix;
+}
+
+/** 前端系统日志脱敏：保留时间/类型/状态码，隐藏密码、Token、Cookie 与订阅链接。 */
+function redactSensitive(input) {
+    let out = String(input == null ? '' : input);
+    out = out.replace(REDACT_URL_RE, (match, scheme, rest) => rest.indexOf('[REDACTED]') !== -1 ? match : redactUri(scheme, rest));
+    out = out.replace(REDACT_AUTH_HEADER_RE, (match, name) => name + ': [REDACTED]');
+    out = out.replace(REDACT_COOKIE_HEADER_RE, (match, name) => name + ': [REDACTED]');
+    out = out.replace(REDACT_BEARER_RE, 'Bearer [REDACTED]');
+    out = out.replace(REDACT_BASIC_RE, 'Basic [REDACTED]');
+    out = out.replace(REDACT_JSON_KV_RE, (match, prefix) => prefix + '"[REDACTED]"');
+    out = out.replace(REDACT_QUOTED_KV_RE, (match, prefix) => prefix + '[REDACTED]');
+    out = out.replace(REDACT_PLAIN_KV_RE, (match, key, sep) => key + sep + '[REDACTED]');
+    return out;
+}
+
 function addLog(type, message) {
     const timestamp = new Date().toLocaleTimeString();
-    const logLine = `[${timestamp}] [${type}] ${message}`;
+    const logLine = `[${timestamp}] [${type}] ${redactSensitive(message)}`;
     bgLogs.unshift(logLine);
     if (bgLogs.length > 50) bgLogs.pop();
 

@@ -13,6 +13,7 @@ use aura::app::{build_router, AppState};
 use aura::auth::Auth;
 use aura::config_apply::{ConfigManager, DbSettings};
 use aura::db::Db;
+use aura::log_redact::{install_panic_hook, RedactingMakeWriter};
 use aura::panel_config::PanelConfig;
 use aura::relay_gateway::{ClashRelayRotator, RelayGateway};
 use aura::scheduler::{self, epoch_now, GuardConfig, OpState, ProbeEngine};
@@ -51,11 +52,13 @@ async fn main() -> ExitCode {
         };
     }
     tracing_subscriber::fmt()
+        .with_writer(RedactingMakeWriter)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
+    install_panic_hook();
     match run().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
@@ -181,6 +184,18 @@ async fn run() -> anyhow::Result<()> {
         Arc::clone(&db),
         panel.username.clone(),
     ))));
+    let initial_password_path = data_path.join(aura::auth::INITIAL_PASSWORD_FILE);
+    match auth.bootstrap(Some(&initial_password_path)) {
+        Ok(Some(_)) => tracing::warn!(
+            audit = "auth",
+            action = "bootstrap",
+            outcome = "rotated",
+            password_file = %initial_password_path.display(),
+            "已生成一次性初始管理员密码，请从该文件读取并登录后立即修改"
+        ),
+        Ok(None) => {}
+        Err(err) => return Err(anyhow::anyhow!("初始化管理员凭据失败: {err}")),
+    }
     let stats = Arc::new(Stats::new(Arc::clone(&db) as Arc<dyn StatsStore>));
     let fetcher = Arc::new(Fetcher::from_env());
 
@@ -207,9 +222,6 @@ async fn run() -> anyhow::Result<()> {
         });
     }
 
-    let auth_disabled = std::env::var("AUTH_DISABLED")
-        .map(|v| v.trim() == "1")
-        .unwrap_or(false);
     let state = AppState::new(
         Arc::clone(&db),
         auth,
@@ -219,8 +231,7 @@ async fn run() -> anyhow::Result<()> {
         fetcher,
     )
     .with_panel_path(panel.panel_path.clone())
-    .with_static_dir(static_dir)
-    .with_auth_disabled(auth_disabled);
+    .with_static_dir(static_dir);
 
     let subs_store = Arc::clone(&state.subs_store);
     let subs_applier = Arc::clone(&state.applier);

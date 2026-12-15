@@ -6,6 +6,7 @@ pub mod config_apply;
 pub mod config_manager;
 pub mod db;
 pub mod ipinfo;
+pub mod log_redact;
 pub mod netguard;
 pub mod panel_config;
 pub mod probe_ip;

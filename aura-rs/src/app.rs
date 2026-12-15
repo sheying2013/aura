@@ -1,7 +1,7 @@
 //! HTTP 层：把 backend/app.py 的 39 个端点搬到 axum，保持请求/响应逐字一致。
 //!
 //! 设计要点：
-//! - 鉴权走 middleware（等价 FastAPI 的 Depends(require_auth)），AUTH_DISABLED=1 时全放行；
+//! - 鉴权走 middleware（等价 FastAPI 的 Depends(require_auth)），不存在运行时鉴权旁路；
 //! - 错误统一用 ApiError，输出 {"detail": ...}，detail 允许是字符串或对象（与 FastAPI 一致）；
 //! - 静态站点挂到 PANEL_PATH，根路径与 PANEL_PATH 都 307 到 PANEL_PATH/；
 //! - 统计流用 SSE，帧格式 data: <payload> 加两个换行。
@@ -144,6 +144,8 @@ pub struct AppState {
     pub http: reqwest::Client,
     pub panel_path: String,
     pub static_dir: PathBuf,
+    /// 仅单元测试可用；生产构建中该字段不存在，也无法通过环境变量关闭鉴权。
+    #[cfg(test)]
     pub auth_disabled: bool,
 }
 
@@ -170,6 +172,7 @@ impl AppState {
             http: reqwest::Client::new(),
             panel_path: DEFAULT_PANEL_PATH.to_string(),
             static_dir: PathBuf::from("static"),
+            #[cfg(test)]
             auth_disabled: false,
         }
     }
@@ -192,6 +195,7 @@ impl AppState {
         self
     }
 
+    #[cfg(test)]
     pub fn with_auth_disabled(mut self, disabled: bool) -> Self {
         self.auth_disabled = disabled;
         self
@@ -247,6 +251,7 @@ fn is_setup_route(method: &Method, path: &str) -> bool {
 
 /// 鉴权中间件：等价 FastAPI 的 require_auth 依赖。
 pub async fn require_auth(State(st): State<AppState>, req: Request, next: Next) -> Response {
+    #[cfg(test)]
     if st.auth_disabled {
         return next.run(req).await;
     }
@@ -286,14 +291,18 @@ fn parse_body<T: serde::de::DeserializeOwned>(body: Value) -> ApiResult<T> {
 // ===================== 鉴权 =====================
 
 async fn auth_status(State(st): State<AppState>) -> Json<Value> {
+    #[cfg(test)]
+    let password_change_required = if st.auth_disabled {
+        false
+    } else {
+        st.auth.is_password_change_required()
+    };
+    #[cfg(not(test))]
+    let password_change_required = st.auth.is_password_change_required();
     Json(json!({
         "authenticated": true,
         "username": st.auth.get_username(),
-        "passwordChangeRequired": if st.auth_disabled {
-            false
-        } else {
-            st.auth.is_password_change_required()
-        },
+        "passwordChangeRequired": password_change_required,
     }))
 }
 
@@ -1721,7 +1730,9 @@ mod tests {
     fn build_with_auth(auth_disabled: bool) -> (Router, Arc<Db>, Arc<FakeConfig>, Arc<Auth>) {
         let db = Arc::new(Db::open_in_memory().expect("mem db"));
         db.init_db().expect("init_db");
-        let auth = Arc::new(Auth::new(Arc::new(FakeAuthStore::new("admin"))));
+        let auth = Arc::new(Auth::new_legacy_admin(Arc::new(FakeAuthStore::new(
+            "admin",
+        ))));
         let stats = Arc::new(Stats::new(Arc::new(FakeStatsStore)));
         let cfg = Arc::new(FakeConfig::default());
         let state = AppState::new(
@@ -2299,7 +2310,8 @@ mod tests {
     #[tokio::test]
     async fn token_query_param_allowed_only_for_sse() {
         let (router, _db, _cfg, auth) = build_with_auth(false);
-        let token = auth.issue_token();
+        let changed = auth.change_password("admin", "newpass123");
+        let token = changed["token"].as_str().unwrap().to_string();
 
         // 1. 常规接口（如 GET /api/nodes）通过 ?token= 访问应被拒绝（401）
         let req_query = Request::builder()
@@ -2327,6 +2339,60 @@ mod tests {
             .body(Body::empty())
             .unwrap();
         let resp = router.clone().oneshot(req_sse).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_requests_are_rejected_without_test_bypass() {
+        let (router, _db, _cfg, auth) = build_with_auth(false);
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/nodes")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // 初始密码会话只能访问改密相关路由。
+        let (res, _) = auth.login_blocking("admin", "admin", "10.1.1.1");
+        let token = res
+            .get("token")
+            .and_then(|v| v.as_str())
+            .unwrap()
+            .to_string();
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/nodes")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        let changed = auth.change_password("admin", "newpass123");
+        let token = changed
+            .get("token")
+            .and_then(|v| v.as_str())
+            .unwrap()
+            .to_string();
+        let resp = router
+            .oneshot(
+                Request::builder()
+                    .uri("/api/nodes")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
     }
 
@@ -2485,16 +2551,16 @@ mod tests {
         let _root_router = build_router(
             AppState::new(
                 db.clone(),
-                Arc::new(Auth::new(Arc::new(crate::wire::AppAuthStore::new(
-                    db.clone(),
-                    "admin",
-                )))),
+                Arc::new(Auth::new_legacy_admin(Arc::new(
+                    crate::wire::AppAuthStore::new(db.clone(), "admin"),
+                ))),
                 Arc::new(Stats::new(Arc::new(FakeStatsStore))),
                 Arc::new(FakeConfig::default()) as Arc<dyn ConfigService>,
                 Arc::new(crate::wire::NoopProber) as Arc<dyn Prober>,
                 Arc::new(FakeFetcher) as Arc<dyn SubscriptionFetcher>,
             )
-            .with_panel_path("/"),
+            .with_panel_path("/")
+            .with_auth_disabled(true),
         );
 
         // mainAuthUser/mainAuthPass 可通过 PUT /api/settings 保存

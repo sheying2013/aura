@@ -20,6 +20,7 @@ from typing import Any, Dict, List, Optional, Set
 import httpx
 
 import db
+import log_redact
 import netguard
 from utils import safe_int as _safe_int
 
@@ -586,7 +587,7 @@ def build_config() -> Dict[str, Any]:
     if notes:
         head = "; ".join(notes[:3])
         tail = " …" if len(notes) > 3 else ""
-        print(f"[config] 出站 hairpin 改写 {len(notes)} 个：{head}{tail}")
+        log_redact.safe_print(f"[config] 出站 hairpin 改写 {len(notes)} 个：{head}{tail}")
     return {"config": config, "errors": errors, "notes": notes}
 
 
@@ -695,19 +696,25 @@ def is_running() -> bool:
 async def _log_reader(reader: asyncio.StreamReader) -> None:
     """把 sing-box 输出写入有上限的日志文件，避免磁盘被持续输出打满。"""
     global _logf
+    redactor = log_redact.StreamRedactor()
+
+    def _write(data: bytes) -> None:
+        if not data or _logf is None:
+            return
+        try:
+            _logf.write(data)
+            if _logf.tell() >= LOG_MAX_BYTES:
+                _rotate_log()
+        except OSError:
+            pass
+
     try:
         while True:
             chunk = await reader.read(64 * 1024)
             if not chunk:
+                _write(redactor.finish())
                 return
-            if _logf is None:
-                continue
-            try:
-                _logf.write(chunk)
-                if _logf.tell() >= LOG_MAX_BYTES:
-                    _rotate_log()
-            except OSError:
-                pass
+            _write(redactor.push(chunk))
     except asyncio.CancelledError:
         raise
 
@@ -770,7 +777,7 @@ async def _reap_proc() -> None:
         tail = " | ".join(l for l in lines if l.strip())[-400:]
     except Exception:
         pass
-    print(f"[singbox] 进程已退出 code={proc.returncode} {tail}")
+    log_redact.safe_print(f"[singbox] 进程已退出 code={proc.returncode} {tail}")
 
 
 async def start() -> bool:
@@ -951,7 +958,7 @@ async def reload_config(config: Dict) -> bool:
                     continue
                 if await _probe_ok():
                     return True
-                print(f"[reload] 等待端口监听中: {probe_endpoints}")
+                log_redact.safe_print(f"[reload] 等待端口监听中: {probe_endpoints}")
     except Exception:
         pass
     # 6s 内新端口未全部监听——热重载未生效，返回 False 由调用方冷重启兜底
@@ -1088,7 +1095,7 @@ async def _apply_config_impl(provided: Optional[Dict] = None) -> Dict[str, Any]:
             reloaded = await reload_config(config)
             if not reloaded:
                 # 热重载未生效，冷重启兜底，保证候选配置真正运行。
-                print("[apply] SIGHUP 热重载未生效，降级冷重启")
+                log_redact.safe_print("[apply] SIGHUP 热重载未生效，降级冷重启")
                 await _stop_unlocked()
                 if not await _start_unlocked():
                     return await _rollback(

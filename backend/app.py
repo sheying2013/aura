@@ -18,12 +18,15 @@ from fastapi.staticfiles import StaticFiles
 import auth
 import config_manager
 import db
+import log_redact
 import models
 import panel_config
 import probe_ip
 import scheduler
 import stats
 import subs_proxy
+
+log_redact.configure_logging()
 
 
 def _apply_outcome_fields(applied: Any) -> Tuple[bool, str]:
@@ -52,12 +55,10 @@ def _client_ip(request: Request) -> str:
 
 
 def require_auth(request: Request) -> None:
-    """所有 /api 请求必须带有效 Bearer token。AUTH_DISABLED=1 时跳过（本地调试用）。
+    """所有 /api 请求必须带有效 Bearer token。
 
     兼容 query token（?token=）：EventSource 无法自定义 header，SSE 端点用它带 token。
     """
-    if os.environ.get("AUTH_DISABLED") == "1":
-        return
     token = ""
     auth_header = request.headers.get("authorization", "")
     if auth_header.startswith("Bearer "):
@@ -79,6 +80,7 @@ async def lifespan(app: FastAPI):
     os.makedirs(DATA_DIR, exist_ok=True)
     os.makedirs(STATIC_DIR, exist_ok=True)
     db.init_db()
+    auth.bootstrap(os.path.join(DATA_DIR, auth.INITIAL_PASSWORD_FILE))
     # 启动前先把 settings.relayDomains（唯一真源）整表同步到 relay_domains：
     # 历史版本遗留的脏表（旧凭据/旧域名）会在容器重启后回退生成旧 config，
     # 造成"改过 relay 凭据但重启后失效"（akkh pu.993699.xyz 事故根因）。
@@ -111,11 +113,10 @@ app = FastAPI(title="SingBox 中转枢纽", lifespan=lifespan)
 
 @app.get("/api/auth/status", dependencies=[Depends(require_auth)])
 def auth_status():
-    auth_disabled = os.environ.get("AUTH_DISABLED") == "1"
     return {
         "authenticated": True,
         "username": auth.get_username(),
-        "passwordChangeRequired": False if auth_disabled else auth.is_password_change_required(),
+        "passwordChangeRequired": auth.is_password_change_required(),
     }
 
 
@@ -813,4 +814,3 @@ async def panel_redirect():
 
 # 静态文件挂到 /admin 前缀；/admin 下 html=True 自动出 index.html
 app.mount(PANEL_PATH, StaticFiles(directory=STATIC_DIR, html=True), name="static")
-

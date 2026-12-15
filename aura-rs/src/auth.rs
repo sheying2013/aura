@@ -4,11 +4,14 @@
 //! - 密码用 PBKDF2-HMAC-SHA256 加盐哈希（100_000 轮），存储格式 salt + "$" + hexhash
 //! - token 用 32 字节随机数生成 hex，服务端只存 SHA256(token) 防泄漏
 //! - 登录失败限流（60s 内 10 次 / 最近失败后 5s 内），失败计数在内存
-//! - 默认密码 admin，首次登录强制改密（password_change_required）
+//! - 首次启动生成一次性随机密码（0600 文件），首次登录强制改密，改密后删除密码文件
 //!
 //! 依赖注入：DB 读写通过 AuthStore trait，不直接依赖 aura::db。
 
 use std::collections::{HashMap, HashSet};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -27,7 +30,8 @@ pub const MAX_FAILURE_KEYS: usize = 1000;
 pub const PBKDF2_ITERATIONS: u32 = 100_000;
 pub const MIN_PASSWORD_LEN: usize = 6;
 pub const MAX_PASSWORD_LEN: usize = 1024;
-pub const DEFAULT_PASSWORD: &str = "admin";
+/// 一次性初始管理员密码文件（位于数据目录，权限 0600，改密后删除）。
+pub const INITIAL_PASSWORD_FILE: &str = "initial-admin-password";
 
 fn now_secs() -> f64 {
     SystemTime::now()
@@ -160,6 +164,70 @@ impl Drop for LoginAttempt<'_> {
 pub struct Auth {
     store: Arc<dyn AuthStore>,
     state: Mutex<State>,
+    bootstrap_lock: Mutex<()>,
+    initial_password_path: Mutex<Option<PathBuf>>,
+}
+
+fn read_initial_password(path: &Path) -> Option<String> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > 4096 {
+        return None;
+    }
+    fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn write_initial_password(path: &Path, password: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建数据目录失败: {e}"))?;
+    }
+    let tmp = path.with_file_name(format!(
+        ".{}.tmp-{}-{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("initial-admin-password"),
+        std::process::id(),
+        random_hex(4)
+    ));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&tmp)
+        .map_err(|e| format!("写入初始密码文件失败: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("设置初始密码文件权限失败: {e}"))?;
+    }
+    let result = file
+        .write_all(format!("{password}\n").as_bytes())
+        .and_then(|_| file.sync_all());
+    drop(file);
+    if let Err(e) = result {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("写入初始密码文件失败: {e}"));
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("保存初始密码文件失败: {e}"));
+    }
+    Ok(())
+}
+
+fn remove_file_if_exists(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("清理初始密码文件失败: {e}")),
+    }
 }
 
 impl Auth {
@@ -167,7 +235,97 @@ impl Auth {
         Self {
             store,
             state: Mutex::new(State::default()),
+            bootstrap_lock: Mutex::new(()),
+            initial_password_path: Mutex::new(None),
         }
+    }
+
+    /// 测试专用：显式写入固定测试密码，生产启动路径不会调用。
+    #[cfg(test)]
+    pub fn new_legacy_admin(store: Arc<dyn AuthStore>) -> Self {
+        let auth = Self::new(store);
+        let fresh = json!({
+            "password_hash": hash_password("admin", ""),
+            "password_change_required": true,
+            "created_at": now_millis(),
+        });
+        if let Err(e) = auth.store.set_setting("auth", fresh) {
+            tracing::warn!("seed test auth failed: {e}");
+        }
+        auth
+    }
+
+    /// 启动时初始化管理员凭据。
+    ///
+    /// - 无密码哈希、旧版默认 admin 哈希、或一次性密码文件丢失/不匹配：生成 24 字节随机密码，
+    ///   以 0600 原子写入数据目录后保存哈希；返回明文供测试，主程序只提示路径不打印密码。
+    /// - 已完成首次改密（password_change_required=false）：删除遗留的一次性密码文件。
+    pub fn bootstrap(
+        &self,
+        initial_password_file: Option<&Path>,
+    ) -> Result<Option<String>, String> {
+        let _guard = self
+            .bootstrap_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(path) = initial_password_file {
+            *self
+                .initial_password_path
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(path.to_path_buf());
+        }
+        let auth = self.store.get_setting("auth").unwrap_or(Value::Null);
+        let stored_hash = auth
+            .get("password_hash")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let change_required = auth
+            .get("password_change_required")
+            .map(crate::config_manager::is_truthy)
+            .unwrap_or(false);
+
+        let legacy_default = !stored_hash.is_empty() && verify_password("admin", &stored_hash);
+        if stored_hash.is_empty() || change_required || legacy_default {
+            let existing = initial_password_file.and_then(read_initial_password);
+            let existing_matches = existing
+                .as_deref()
+                .map(|pw| verify_password(pw, &stored_hash))
+                .unwrap_or(false);
+            if stored_hash.is_empty() || !existing_matches || legacy_default {
+                let password = random_hex(24);
+                if let Some(path) = initial_password_file {
+                    write_initial_password(path, &password)?;
+                }
+                let fresh = json!({
+                    "password_hash": hash_password(&password, ""),
+                    "password_change_required": true,
+                    "created_at": now_millis(),
+                });
+                if let Err(e) = self.store.set_setting("auth", fresh) {
+                    if let Some(path) = initial_password_file {
+                        let _ = fs::remove_file(path);
+                    }
+                    return Err(format!("保存管理员凭据失败: {e}"));
+                }
+                tracing::warn!(
+                    audit = "auth",
+                    action = "bootstrap",
+                    outcome = "rotated",
+                    password_file = %initial_password_file.map(|p| p.display().to_string()).unwrap_or_default(),
+                    "已生成一次性随机管理员密码，首次登录后必须修改"
+                );
+                return Ok(Some(password));
+            }
+            return Ok(None);
+        }
+
+        if let Some(path) = initial_password_file {
+            if let Err(e) = remove_file_if_exists(path) {
+                tracing::warn!(audit = "auth", action = "bootstrap", outcome = "cleanup_failed", error = %e, "清理一次性密码文件失败");
+            }
+        }
+        Ok(None)
     }
 
     pub fn get_username(&self) -> String {
@@ -180,24 +338,8 @@ impl Auth {
     }
 
     fn get_auth(&self) -> Value {
-        let auth = self.store.get_setting("auth").unwrap_or(Value::Null);
-        let has_hash = auth
-            .get("password_hash")
-            .and_then(|v| v.as_str())
-            .map(|s| !s.is_empty())
-            .unwrap_or(false);
-        if has_hash {
-            return auth;
-        }
-        let fresh = json!({
-            "password_hash": hash_password(DEFAULT_PASSWORD, ""),
-            "password_change_required": true,
-            "created_at": now_millis(),
-        });
-        if let Err(e) = self.store.set_setting("auth", fresh.clone()) {
-            tracing::warn!("初始化默认 auth 设置失败: {}", e);
-        }
-        fresh
+        // 凭据只由启动时的 bootstrap 或改密流程创建，读取路径绝不生成默认密码。
+        self.store.get_setting("auth").unwrap_or(Value::Null)
     }
 
     fn prune_failures(state: &mut State, now: f64) {
@@ -286,6 +428,7 @@ impl Auth {
     pub fn login_blocking(&self, username: &str, password: &str, key: &str) -> (Value, bool) {
         let key = if key.is_empty() { "unknown" } else { key };
         let Some(_attempt) = self.begin_attempt(key) else {
+            tracing::warn!(audit = "auth", action = "login", outcome = "rate_limited", username = %username, source = %key, "登录被限流");
             return (
                 json!({"ok": false, "error": "尝试过于频繁，请稍后再试"}),
                 false,
@@ -294,6 +437,7 @@ impl Auth {
         {
             let mut state = self.state.lock().unwrap();
             if Self::check_rate_limited_locked(&mut state, key) {
+                tracing::warn!(audit = "auth", action = "login", outcome = "rate_limited", username = %username, source = %key, "登录被限流");
                 return (
                     json!({"ok": false, "error": "尝试过于频繁，请稍后再试"}),
                     false,
@@ -314,6 +458,7 @@ impl Auth {
         };
         let mut state = self.state.lock().unwrap();
         if Self::check_rate_limited_locked(&mut state, key) {
+            tracing::warn!(audit = "auth", action = "login", outcome = "rate_limited", username = %username, source = %key, "登录被限流");
             return (
                 json!({"ok": false, "error": "尝试过于频繁，请稍后再试"}),
                 false,
@@ -321,6 +466,7 @@ impl Auth {
         }
         if !ok {
             Self::record_failure_locked(&mut state, key);
+            tracing::warn!(audit = "auth", action = "login", outcome = "denied", username = %username, source = %key, "登录失败");
             return (json!({"ok": false, "error": "用户名或密码错误"}), true);
         }
         let token = Self::issue_token_locked(&mut state);
@@ -329,6 +475,7 @@ impl Auth {
             .get("password_change_required")
             .map(crate::config_manager::is_truthy)
             .unwrap_or(false);
+        tracing::info!(audit = "auth", action = "login", outcome = "success", username = %username, source = %key, password_change_required = change_required, "登录成功");
         (
             json!({"ok": true, "token": token, "passwordChangeRequired": change_required}),
             false,
@@ -392,6 +539,18 @@ impl Auth {
             }
         };
         drop(attempt);
+        let ok = res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+        if ok {
+            let change_required = res
+                .get("passwordChangeRequired")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            tracing::info!(audit = "auth", action = "login", outcome = "success", username = %username, source = %key, password_change_required = change_required, "登录成功");
+        } else if delay {
+            tracing::warn!(audit = "auth", action = "login", outcome = "denied", username = %username, source = %key, "登录失败");
+        } else {
+            tracing::warn!(audit = "auth", action = "login", outcome = "rate_limited", username = %username, source = %key, "登录被限流");
+        }
         if delay {
             tokio::time::sleep(std::time::Duration::from_secs_f64(FAIL_LOCKOUT_SECONDS)).await;
         }
@@ -435,16 +594,21 @@ impl Auth {
     }
 
     pub fn change_password(&self, old_password: &str, new_password: &str) -> Value {
+        let audit_user = self.get_username();
         if old_password.len() > MAX_PASSWORD_LEN {
+            tracing::warn!(audit = "auth", action = "password_change", outcome = "denied", username = %audit_user, reason = "old_password_too_long", "修改密码被拒绝");
             return json!({"ok": false, "error": "旧密码错误"});
         }
         if new_password.chars().count() < MIN_PASSWORD_LEN {
+            tracing::warn!(audit = "auth", action = "password_change", outcome = "denied", username = %audit_user, reason = "new_password_too_short", "修改密码被拒绝");
             return json!({"ok": false, "error": "新密码至少 6 位"});
         }
         if new_password.len() > MAX_PASSWORD_LEN {
+            tracing::warn!(audit = "auth", action = "password_change", outcome = "denied", username = %audit_user, reason = "new_password_too_long", "修改密码被拒绝");
             return json!({"ok": false, "error": "新密码过长"});
         }
         if new_password == old_password {
+            tracing::warn!(audit = "auth", action = "password_change", outcome = "denied", username = %audit_user, reason = "same_password", "修改密码被拒绝");
             return json!({"ok": false, "error": "新密码不能与旧密码相同"});
         }
         let mut auth = self.get_auth();
@@ -454,6 +618,7 @@ impl Auth {
             .unwrap_or("")
             .to_string();
         if !verify_password(old_password, &stored) {
+            tracing::warn!(audit = "auth", action = "password_change", outcome = "denied", username = %audit_user, reason = "old_password_mismatch", "修改密码被拒绝");
             return json!({"ok": false, "error": "旧密码错误"});
         }
         let new_hash = hash_password(new_password, "");
@@ -466,8 +631,19 @@ impl Auth {
         if let Err(e) = self.store.set_setting("auth", auth) {
             return json!({"ok": false, "error": format!("保存失败：{}", e)});
         }
+        let password_file = self
+            .initial_password_path
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(path) = password_file {
+            if let Err(e) = remove_file_if_exists(&path) {
+                tracing::warn!(audit = "auth", action = "password_change", outcome = "cleanup_failed", username = %audit_user, error = %e, "删除初始密码文件失败");
+            }
+        }
         state.tokens.clear();
         let token = Self::issue_token_locked(&mut state);
+        tracing::info!(audit = "auth", action = "password_change", outcome = "success", username = %audit_user, "密码修改成功，旧会话已失效");
         json!({"ok": true, "message": "密码修改成功", "token": token})
     }
 
@@ -495,6 +671,7 @@ impl Auth {
         let token_hash = sha256_hex(token);
         let mut state = self.state.lock().unwrap();
         state.tokens.remove(&token_hash);
+        tracing::info!(audit = "auth", action = "logout", outcome = "success", username = %self.get_username(), "已退出登录");
     }
 
     /// 签发有效内存令牌（测试与内部通道共用）。
@@ -537,7 +714,7 @@ mod tests {
 
     fn mk() -> (Arc<MemStore>, Auth) {
         let store = Arc::new(MemStore::new());
-        let auth = Auth::new(store.clone());
+        let auth = Auth::new_legacy_admin(store.clone());
         (store, auth)
     }
 
@@ -592,21 +769,103 @@ mod tests {
     }
 
     #[test]
-    fn get_auth_bootstraps_default_admin() {
-        let (store, auth) = mk();
-        let a = auth.get_auth();
+    fn get_auth_never_creates_default_credentials() {
+        let store = Arc::new(MemStore::new());
+        let auth = Auth::new(store.clone());
+        assert!(auth.get_auth().is_null());
+        assert!(store.get_setting("auth").is_none());
+        assert!(!auth.verify_password_default("admin"));
+        let (res, _) = auth.login_blocking("admin", "admin", "1.2.3.4");
+        assert_eq!(res.get("ok").and_then(|v| v.as_bool()), Some(false));
+    }
+
+    fn temp_auth_file(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "aura-auth-test-{name}-{}-{}",
+            std::process::id(),
+            random_hex(4)
+        ))
+    }
+
+    #[test]
+    fn bootstrap_generates_random_password_file_and_removes_after_change() {
+        let store = Arc::new(MemStore::new());
+        let auth = Auth::new(store.clone());
+        let file = temp_auth_file("bootstrap");
+        let password = auth
+            .bootstrap(Some(&file))
+            .expect("bootstrap")
+            .expect("initial password");
+        assert_eq!(password.len(), 48);
+        assert_ne!(password, "admin");
+        assert_eq!(fs::read_to_string(&file).unwrap().trim(), password);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let stored = store.get_setting("auth").unwrap();
         assert_eq!(
-            a.get("password_change_required").and_then(|v| v.as_bool()),
+            stored
+                .get("password_change_required")
+                .and_then(|v| v.as_bool()),
             Some(true)
         );
-        assert!(a.get("created_at").is_some());
-        let stored = store.get_setting("auth").unwrap();
-        assert!(stored
-            .get("password_hash")
-            .and_then(|v| v.as_str())
-            .unwrap()
-            .contains('$'));
+        let (res, _) = auth.login_blocking("admin", &password, "1.2.3.4");
+        assert_eq!(res.get("ok").and_then(|v| v.as_bool()), Some(true));
+        // 幂等：同一密码文件仍匹配，不重复轮换。
+        assert!(auth.bootstrap(Some(&file)).unwrap().is_none());
+        assert_eq!(fs::read_to_string(&file).unwrap().trim(), password);
+
+        let changed = auth.change_password(&password, "newpass123");
+        assert_eq!(changed.get("ok").and_then(|v| v.as_bool()), Some(true));
+        assert!(!file.exists(), "改密后必须删除一次性密码文件");
+        assert!(!auth.is_password_change_required());
+        assert!(auth.bootstrap(Some(&file)).unwrap().is_none());
+        let _ = fs::remove_file(&file);
+    }
+
+    #[test]
+    fn bootstrap_rotates_legacy_admin_and_recreates_missing_file() {
+        let store = Arc::new(MemStore::new());
+        let auth = Auth::new_legacy_admin(store.clone());
         assert!(auth.verify_password_default("admin"));
+        let file = temp_auth_file("legacy");
+        let password = auth.bootstrap(Some(&file)).unwrap().expect("rotated");
+        assert_eq!(password.len(), 48);
+        assert!(!auth.verify_password_default("admin"));
+        assert!(auth.verify_password_default(&password));
+
+        fs::remove_file(&file).unwrap();
+        let recreated = auth.bootstrap(Some(&file)).unwrap().expect("recreated");
+        assert_ne!(recreated, password);
+        assert!(auth.verify_password_default(&recreated));
+        let _ = fs::remove_file(&file);
+    }
+
+    #[test]
+    fn bootstrap_rotates_legacy_admin_even_when_change_not_required() {
+        let store = Arc::new(MemStore::new());
+        store
+            .set_setting(
+                "auth",
+                json!({
+                    "password_hash": hash_password("admin", ""),
+                    "password_change_required": false,
+                }),
+            )
+            .unwrap();
+        let auth = Auth::new(store.clone());
+        let file = temp_auth_file("legacy-no-flag");
+        let password = auth.bootstrap(Some(&file)).unwrap().expect("rotated");
+        assert!(!auth.verify_password_default("admin"));
+        assert!(auth.verify_password_default(&password));
+        assert_eq!(
+            store.get_setting("auth").unwrap()["password_change_required"],
+            json!(true)
+        );
+        let _ = fs::remove_file(&file);
     }
 
     #[test]
@@ -738,19 +997,24 @@ mod tests {
 
     #[test]
     fn username_falls_back_to_admin() {
-        struct EmptyStore;
+        struct EmptyStore {
+            settings: StdMutex<HashMap<String, Value>>,
+        }
         impl AuthStore for EmptyStore {
-            fn get_setting(&self, _k: &str) -> Option<Value> {
-                None
+            fn get_setting(&self, k: &str) -> Option<Value> {
+                self.settings.lock().unwrap().get(k).cloned()
             }
-            fn set_setting(&self, _k: &str, _v: Value) -> Result<(), String> {
+            fn set_setting(&self, k: &str, v: Value) -> Result<(), String> {
+                self.settings.lock().unwrap().insert(k.to_string(), v);
                 Ok(())
             }
             fn username(&self) -> String {
                 String::new()
             }
         }
-        let auth = Auth::new(Arc::new(EmptyStore));
+        let auth = Auth::new_legacy_admin(Arc::new(EmptyStore {
+            settings: StdMutex::new(HashMap::new()),
+        }));
         assert_eq!(auth.get_username(), "admin");
         let (res, _) = auth.login_blocking("admin", "admin", "6.6.6.6");
         assert_eq!(res.get("ok").and_then(|v| v.as_bool()), Some(true));

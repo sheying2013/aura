@@ -31,6 +31,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
 
+use crate::log_redact::StreamRedactor;
 use crate::scheduler::{BoxFuture, GuardHost};
 use crate::singbox_proc::{self, LogFile, ProcPaths, Signal};
 
@@ -372,13 +373,25 @@ where
         .name(format!("singbox-log-{}", tag))
         .spawn(move || {
             let mut buf = [0u8; 64 * 1024];
+            let mut redactor = StreamRedactor::default();
             loop {
                 match reader.read(&mut buf) {
-                    Ok(0) => break,
+                    Ok(0) => {
+                        let tail = redactor.finish();
+                        if !tail.is_empty() {
+                            let mut guard = log.lock().unwrap_or_else(|e| e.into_inner());
+                            let _ = guard.write_chunk(&tail);
+                        }
+                        break;
+                    }
                     Ok(n) => {
+                        let clean = redactor.push(&buf[..n]);
+                        if clean.is_empty() {
+                            continue;
+                        }
                         let mut guard = log.lock().unwrap_or_else(|e| e.into_inner());
                         // 写盘/轮转出错时继续排空管道，避免关闭读端导致 sing-box 写日志触发 SIGPIPE。
-                        let _ = guard.write_chunk(&buf[..n]);
+                        let _ = guard.write_chunk(&clean);
                     }
                     Err(_) => break,
                 }

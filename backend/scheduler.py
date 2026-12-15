@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional
 import config_manager
 import db
 import httpx
+import log_redact
 import probe_ip
 import subs_proxy
 from utils import is_ip_address as _is_ip_address
@@ -522,7 +523,7 @@ async def _sync_relay_exits_after_probe(probe_results: Optional[List[Dict[str, A
                     best, best_delay = t, d
             if best is None:
                 if cur:
-                    print(f"[relay-exit] {rd_tag} 候选全被瞬时判定不通，维持当前出口 {cur}")
+                    log_redact.safe_print(f"[relay-exit] {rd_tag} 候选全被瞬时判定不通，维持当前出口 {cur}")
                 continue
             if best == cur:
                 continue
@@ -531,9 +532,9 @@ async def _sync_relay_exits_after_probe(probe_results: Optional[List[Dict[str, A
                                      json={"name": best}, headers=hdrs)
                 if r.status_code in (200, 204):
                     _relay_switch_time[rd["id"]] = time.time()
-                    print(f"[relay-exit] {rd_tag} 出口 → {best} (delay {best_delay}ms)")
+                    log_redact.safe_print(f"[relay-exit] {rd_tag} 出口 → {best} (delay {best_delay}ms)")
             except Exception as e:
-                print(f"[relay-exit] PUT 切换 {rd_tag} 失败: {e}")
+                log_redact.safe_print(f"[relay-exit] PUT 切换 {rd_tag} 失败: {e}")
 
 
 async def _probe_loop() -> None:
@@ -580,7 +581,7 @@ async def _disabled_revive_loop() -> None:
                 continue  # 与定时探活重叠（互斥跳过）或 sing-box 不可用
             revived = sum(1 for r in results if r.get("status") == "online")
             if revived:
-                print(f"[probe] 自动复查：{revived}/{len(results)} 个停用节点恢复在线，自动回池")
+                log_redact.safe_print(f"[probe] 自动复查：{revived}/{len(results)} 个停用节点恢复在线，自动回池")
         except Exception:
             pass
 
@@ -660,7 +661,7 @@ async def _rotate_random_relay() -> Optional[str]:
             chosen = node
             break
     if chosen is None:
-        print("[relay-rotate] 本轮候选节点全部不通，维持当前出口")
+        log_redact.safe_print("[relay-rotate] 本轮候选节点全部不通，维持当前出口")
         return None
     tag = outbound_tag_for(chosen)
     # 运行时切换：selector 支持 PUT /proxies（urltest 不支持，故生成层已改用 selector）。
@@ -685,11 +686,11 @@ async def _rotate_random_relay() -> Optional[str]:
                     headers=hdrs,
                 )
         except Exception as e:
-            print(f"[relay-rotate] PUT 切换 {rd_tag} 失败: {e}")
+            log_redact.safe_print(f"[relay-rotate] PUT 切换 {rd_tag} 失败: {e}")
     settings = db.get_setting("system", {}) or {}
     settings["randomRotateCurrent"] = tag
     db.set_setting("system", settings)
-    print(f"[relay-rotate] 随机出口 → {chosen.get('name')} ({tag})")
+    log_redact.safe_print(f"[relay-rotate] 随机出口 → {chosen.get('name')} ({tag})")
     return tag
 
 
@@ -710,7 +711,7 @@ async def _relay_random_loop() -> None:
                 continue
             await _rotate_random_relay()
         except Exception as e:
-            print(f"[relay-rotate] 失败: {e}")
+            log_redact.safe_print(f"[relay-rotate] 失败: {e}")
 
 
 # ---------- 崩溃守护 ----------
@@ -736,12 +737,12 @@ async def _recycle_if_fd_leak() -> bool:
     if now - _fd_restart_at < FD_RESTART_COOLDOWN:
         return False
     _fd_restart_at = now
-    print(f"[guard] sing-box fd 泄漏（{fds} > {FD_LIMIT}），重启回收连接")
+    log_redact.safe_print(f"[guard] sing-box fd 泄漏（{fds} > {FD_LIMIT}），重启回收连接")
     try:
         await config_manager.stop()
         await config_manager.start()
     except Exception as e:
-        print(f"[guard] fd 泄漏重启失败: {e}")
+        log_redact.safe_print(f"[guard] fd 泄漏重启失败: {e}")
     return True
 
 
@@ -771,7 +772,7 @@ async def _guard_loop() -> None:
         if len(_restart_times) >= MAX_RESTARTS_PER_MIN:
             # 限流：进入 60s 冷却，等时间推移后自动恢复
             if not _guard_paused:
-                print("[guard] sing-box 崩溃过于频繁，进入 60s 冷却")
+                log_redact.safe_print("[guard] sing-box 崩溃过于频繁，进入 60s 冷却")
             _guard_paused = True
             continue
         _guard_paused = False
