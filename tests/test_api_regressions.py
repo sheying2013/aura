@@ -253,6 +253,7 @@ def test_shutdown_cancels_background_tasks(monkeypatch, tmp_path):
     monkeypatch.setattr(app, "STATIC_DIR", str(tmp_path))
     monkeypatch.setattr(db, "init_db", lambda: None)
     monkeypatch.setattr(db, "get_setting", lambda *args: {})
+    monkeypatch.setattr(app.auth, "bootstrap", lambda *args: None)
     monkeypatch.setattr(app.config_manager, "CONFIG_PATH", str(tmp_path / "missing"))
     monkeypatch.setattr(app.config_manager, "CONFIG_BAK_PATH", str(tmp_path / "missing-bak"))
     monkeypatch.setattr(app.scheduler, "start_scheduler", lambda loop: None)
