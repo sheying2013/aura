@@ -63,9 +63,9 @@ jobs:
           resp=$(curl -s --max-time 5 -X POST http://127.0.0.1:19001/api/auth/login \
             -H 'Content-Type: application/json' \
             -d '{"username":"admin","password":"admin"}')
-          echo "login response: $resp"
           echo "$resp" | grep -q '"ok":true' || { echo "FAIL: login did not succeed"; docker logs aura-test; exit 1; }
-          echo "$resp" | grep -q '"passwordChangeRequired":true' || echo "warn: passwordChangeRequired not true (maybe already changed)"
+          echo "$resp" | grep -q '"passwordChangeRequired":true' || { echo "FAIL: first login must require a password change"; exit 1; }
+          echo "login API accepted admin/admin and requires password change"
 
       - name: Scan logs for tracebacks
         if: always()

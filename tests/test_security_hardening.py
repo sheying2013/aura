@@ -33,37 +33,35 @@ def isolated_auth_db(tmp_path, monkeypatch):
         db._conn = None
 
 
-def test_default_admin_login_fails_without_bootstrap(isolated_auth_db):
+def test_default_admin_login_is_created_by_bootstrap_and_requires_change(isolated_auth_db, tmp_path):
+    path = tmp_path / auth.INITIAL_PASSWORD_FILE
+    assert auth.bootstrap(str(path)) is None
     result, delay = auth._login("admin", "admin", "default-check")
-    assert result["ok"] is False
-    assert delay is True
+    assert result["ok"] is True
+    assert result["passwordChangeRequired"] is True
+    assert delay is False
+    assert not path.exists()
 
 
-def test_bootstrap_rotates_legacy_default_and_uses_private_file(isolated_auth_db, tmp_path):
+def test_bootstrap_preserves_admin_default_and_requires_password_change(isolated_auth_db, tmp_path):
     db.set_setting("auth", {
         "password_hash": auth.hash_password("admin"),
         "password_change_required": False,
     })
     path = tmp_path / auth.INITIAL_PASSWORD_FILE
-    password = auth.bootstrap(str(path))
-    assert password and password != "admin" and len(password) >= 48
-    assert path.read_text(encoding="utf-8").strip() == password
-    if os.name == "posix":
-        assert stat.S_IMODE(path.stat().st_mode) == 0o600
-    denied, denied_delay = auth._login("admin", "admin", "legacy")
-    assert denied["ok"] is False and denied_delay is True
-    session, delay = auth._login("admin", password, "bootstrap")
+    assert auth.bootstrap(str(path)) is None
+    session, delay = auth._login("admin", "admin", "bootstrap")
     assert session["ok"] is True and session["passwordChangeRequired"] is True
     assert delay is False
     assert auth.bootstrap(str(path)) is None
-    assert path.read_text(encoding="utf-8").strip() == password
+    assert not path.exists()
 
 
 def test_initial_password_file_is_removed_after_password_change(isolated_auth_db, tmp_path):
     path = tmp_path / auth.INITIAL_PASSWORD_FILE
-    password = auth.bootstrap(str(path))
-    assert password and path.exists()
-    changed = auth.change_password(password, "new-password-123")
+    assert auth.bootstrap(str(path)) is None
+    assert not path.exists()
+    changed = auth.change_password("admin", "new-password-123")
     assert changed["ok"] is True
     assert not path.exists()
     assert auth.bootstrap(str(path)) is None

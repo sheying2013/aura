@@ -39,9 +39,8 @@ def login(http, password="admin"):
 
 
 def test_initial_password_session_is_limited(api_client, tmp_path):
-    password = auth.bootstrap(str(tmp_path / auth.INITIAL_PASSWORD_FILE))
-    assert password and password != "admin"
-    session = login(api_client, password)
+    assert auth.bootstrap(str(tmp_path / auth.INITIAL_PASSWORD_FILE)) is None
+    session = login(api_client, "admin")
     assert session["passwordChangeRequired"]
     headers = {"Authorization": "Bearer " + session["token"]}
     assert api_client.get("/api/auth/check", headers=headers).status_code == 200
@@ -52,7 +51,7 @@ def test_initial_password_session_is_limited(api_client, tmp_path):
     assert api_client.post("/api/nodes", headers=headers, json=payload).status_code == 403
     assert db.list_nodes() == []
     response = api_client.post("/api/auth/change-password", headers=headers,
-                               json={"oldPassword": password, "newPassword": "new-password"})
+                               json={"oldPassword": "admin", "newPassword": "new-password"})
     assert response.status_code == 200
     assert api_client.get("/api/nodes", headers=headers).status_code == 401
     updated = {"Authorization": "Bearer " + response.json()["token"]}

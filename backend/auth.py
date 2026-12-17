@@ -122,30 +122,17 @@ def bootstrap(initial_password_file: str | None = None) -> str | None:
         stored_hash = str(auth.get("password_hash") or "")
         change_required = bool(auth.get("password_change_required", False))
         legacy_default = bool(stored_hash and verify_password("admin", stored_hash))
-        if not stored_hash or change_required or legacy_default:
-            existing = _read_initial_password(initial_password_file) if initial_password_file else None
-            existing_matches = bool(existing and verify_password(existing, stored_hash))
-            if not stored_hash or not existing_matches or legacy_default:
-                password = secrets.token_hex(24)
-                if initial_password_file:
-                    _write_initial_password(initial_password_file, password)
-                fresh = {
-                    "password_hash": hash_password(password),
-                    "password_change_required": True,
-                    "created_at": int(time.time() * 1000),
-                }
-                try:
-                    db.set_setting("auth", fresh)
-                except Exception as exc:
-                    if initial_password_file:
-                        try:
-                            os.unlink(initial_password_file)
-                        except OSError:
-                            pass
-                    raise RuntimeError(f"保存管理员凭据失败: {exc}") from exc
-                log_redact.audit("bootstrap", action="bootstrap", outcome="rotated", password_file=initial_password_file or "", source="startup")
-                return password
-            return None
+        if not stored_hash or legacy_default:
+            fresh = {
+                "password_hash": hash_password("admin"),
+                "password_change_required": True,
+                "created_at": int(time.time() * 1000),
+            }
+            try:
+                db.set_setting("auth", fresh)
+            except Exception as exc:
+                raise RuntimeError(f"保存管理员凭据失败: {exc}") from exc
+            log_redact.audit("bootstrap", action="bootstrap", outcome="admin_admin_created", source="startup")
         if initial_password_file:
             _remove_initial_password(initial_password_file)
         return None
